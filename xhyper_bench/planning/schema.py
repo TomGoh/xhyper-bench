@@ -1,4 +1,7 @@
-"""Validation of author plans and suite selections against the packaged v1 schema."""
+"""用随包发布的 v1 模式检查作者计划和套件中的用例选择。
+
+验证器实现现行模式用到的结构关键字。新增模式约束时需要同步核对递归检查器，再扩展相应的输入测试。
+"""
 import json
 import re
 from functools import lru_cache
@@ -9,13 +12,31 @@ from .validation import JSON_TYPES, fail
 
 @lru_cache(maxsize=1)
 def _schema():
+    """读取并缓存本进程使用的 v1 计划模式。
+
+    Returns:
+        从包根目录 plan-v1.schema.json 加载的 JSON 字典。若该路径缺失，则尝试源码树的 docs/design 路径。
+
+    Raises:
+        OSError: 无法读取模式文件。
+        ValueError: 模式文件中的 JSON 无法解析。
+    """
     local = Path(__file__).resolve().parents[1] / 'plan-v1.schema.json'
     path = local if local.is_file() else local.parent.parent / 'docs/design/plan-v1.schema.json'
     return json.loads(path.read_text(encoding='utf-8'))
 
 
 def _validate(value, rule, path):
-    """Evaluate exactly the validation vocabulary used in the shipped v1 schema."""
+    """递归应用随包模式所用的类型、引用、枚举、数组和对象约束。
+
+    Args:
+        value: 当前正在验证的 JSON 值。
+        rule: 当前值对应的 v1 模式片段。本地引用从顶层 $defs 解析。
+        path: 字段位置，递归时追加键或数组下标。
+
+    Raises:
+        PlanError: 值违反模式中的结构或字段约束。
+    """
     if '$ref' in rule:
         return _validate(value, _schema()['$defs'][rule['$ref'].split('/')[-1]], path)
     if 'const' in rule and (type(value) is not type(rule['const']) or value != rule['const']):
@@ -58,8 +79,24 @@ def _validate(value, rule, path):
 
 
 def validate_author_plan(author):
+    """用 v1 顶层模式检查字段、版本及用例或套件选择的互斥关系。
+
+    Args:
+        author: 待解析的作者计划 JSON 对象。
+
+    Raises:
+        PlanError: 计划未满足顶层或嵌套规则，异常路径以 plan 开头。
+    """
     _validate(author, _schema(), 'plan')
 
 
 def validate_suite_cases(cases):
+    """用作者计划的 cases 规则检查扩展所注册套件的内容。
+
+    Args:
+        cases: 某个已选套件的有序用例选择列表。
+
+    Raises:
+        PlanError: 列表或其中的元素未满足结构约束，异常路径以 suite.cases 开头。
+    """
     _validate(cases, _schema()['properties']['cases'], 'suite.cases')

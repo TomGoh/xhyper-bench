@@ -1,4 +1,8 @@
-"""Validate individual measurements and classify their eligibility for comparison."""
+"""核对实测条件、标注观测资格并生成比较签名。
+
+原始行总会保留明确的资格和排除理由。签名描述用例、观测定义、时钟类型及
+已核验的实际条件，供分析层对同一语义的测量分组。数值形态由共享测量模块验证。
+"""
 from collections import defaultdict
 
 from ..files import encoded
@@ -6,6 +10,18 @@ from ..measurements import validate_values
 
 
 def _conditions(checks, policy, metric, conflicted_paths):
+    """为每项必须匹配的条件选择适用于当前指标的核验证据。
+
+    Args:
+        checks: 当前尝试的核验记录。
+        policy: 条件名到比较规则的映射。此处处理 must_match 项。
+        metric: 当前指标行，提供 metric_id 与可选的测量窗口。
+        conflicted_paths: 已标为原始证据冲突的路径集合，包含冲突双方。
+
+    Returns:
+        (已验证条件值, 缺失的条件名, 冲突的条件名)。按条件名、角色、指标及窗口筛选；
+        值按规范 JSON 比较，显式失败或有效值分歧归入冲突。
+    """
     values, missing, conflicts = {}, [], []
     for key, rule in policy.items():
         if rule != "must_match":
@@ -28,6 +44,20 @@ def _conditions(checks, policy, metric, conflicted_paths):
 
 
 def _classify(row, slot, attempt, plan, checks, conflicted_paths):
+    """检查一条观测的可比条件，生成分组签名并列出所有排除理由。
+
+    Args:
+        row: 已验证数值形态的指标行，含证据引用和测量定义字段。
+        slot: 对应计划格，提供预期目标和产物、Profile、用例及预期指标。
+        attempt: 所属尝试，提供实际目标、实际摘要、授权标识与尝试序号。
+        plan: 冻结计划，提供条件策略、观测器和分析集等信息。
+        checks: 当前尝试的核验行。
+        conflicted_paths: 存在冲突的原始证据路径集合。
+
+    Returns:
+        (签名字典, 带分类字段的观测副本)。eligibility 描述身份、指标及条件证据；
+        exclusions 还覆盖非授权首试、不支持的汇总、观测不完整及删失等情形。
+    """
     definition = slot.get("metrics", {}).get(row["metric_id"])
     conditions, missing, conflicts = _conditions(checks, plan["condition_policy"], row, conflicted_paths)
     if not row.get("evidence_refs"):
@@ -86,7 +116,17 @@ def _classify(row, slot, attempt, plan, checks, conflicted_paths):
 
 
 def classify_observations(snapshot):
-    """Yield each comparison signature and observation in original measurement order."""
+    """按指标表的原始顺序生成比较签名和分类后的观测。
+
+    Args:
+        snapshot: 已校验引用关系的快照，含计划、计划格、尝试、核验、证据和指标。
+
+    Yields:
+        每条指标对应的 (签名, 观测字典)。历史快照中省略的空数值端点按 None 读取。
+
+    Raises:
+        ValueError: 点值、区间、右删失、未知或竞争事件的数字组合无效。
+    """
     plan = snapshot["plan"]
     slots = {slot["slot_id"]: slot for slot in snapshot["slots"]}
     attempts = {attempt["attempt_id"]: attempt for attempt in snapshot["attempts"]}

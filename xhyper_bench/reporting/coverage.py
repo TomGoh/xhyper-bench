@@ -1,8 +1,21 @@
-"""Count outcomes for scheduled slots, attempts and expected metrics."""
+"""按计划格与按尝试两种计数单位统计执行覆盖情况。
+
+格级指标分别衡量授权首试完成数和授权重试后的完成数。尝试级指标计入全部
+尝试，含额外或未经授权的记录。未确定的结果独立计数，保留未启动格与预期指标。
+"""
 from collections import Counter, defaultdict
 
 
 def _indexed(rows, field):
+    """按一个字段把记录分组，保留组内的输入顺序。
+
+    Args:
+        rows: 要分组的记录序列。
+        field: 用于查找组键的记录字段。
+
+    Returns:
+        键到记录列表的 defaultdict，缺失键可取得空列表。
+    """
     groups = defaultdict(list)
     for row in rows:
         groups[row[field]].append(row)
@@ -10,16 +23,46 @@ def _indexed(rows, field):
 
 
 def _pending(attempt):
+    """判断一次尝试的完成结果是否仍待确认。
+
+    Args:
+        attempt: 含 completed 与可选 observation_end 的尝试行。
+
+    Returns:
+        尝试尚未完成且观测末端缺失或为 observer_lost 时返回 True。
+    """
     return attempt["completed"] is not True and attempt.get("observation_end") in (None, "observer_lost")
 
 
 def _rate(successes, total, pending):
+    """按给定分母计算完成比例，并保留未决和已知未完成数。
+
+    Args:
+        successes: 对应口径下的完成数。
+        total: 同一口径下的总计数。
+        pending: 仍待确认的计数，属于 total 中尚未完成的部分。
+
+    Returns:
+        含 completed、denominator、fraction、pending 和 not_completed 的字典；
+        分母为零时 fraction 为 None。
+    """
     return {"completed": successes, "denominator": total,
             "fraction": successes / total if total else None,
             "pending": pending, "not_completed": total - successes - pending}
 
 
 def _coverage(slots, attempts, attempts_by_slot):
+    """计算同一组计划格的首试、所有尝试及重试后三种完成口径。
+
+    Args:
+        slots: 选定的计划格行，含其当前状态。
+        attempts: 属于这些格的全部尝试，包含未授权尝试。
+        attempts_by_slot: 从 slot_id 到尝试列表的索引，用于识别首试、重试和空格。
+
+    Returns:
+        三种完成比例、未授权数、没有尝试记录的格数、启动与观测末端分布，
+        以及每个计划格的标识、状态、原因和关联尝试列表。
+    """
     first_success = final_success = first_pending = final_pending = 0
     rows = []
     for slot in slots:
@@ -47,6 +90,16 @@ def _coverage(slots, attempts, attempts_by_slot):
 
 
 def summarize_coverage(snapshot, observations):
+    """为整个计划和每个变体计算覆盖率，并点数每个预期指标。
+
+    Args:
+        snapshot: 包含计划格、预期指标描述符和全部尝试的已验证快照。
+        observations: 经过分类的观测行，每行拥有 slot_id、metric_id 和 exclusions。
+
+    Returns:
+        (计划覆盖率, 按变体的覆盖率) 二元组。计划级的每格列出每个预期指标的
+        已记录行数和无排除原因的首试行数；变体级摘要省略逐格明细。
+    """
     slots = snapshot["slots"]
     attempts = snapshot["attempts"]
     attempts_by_slot = _indexed(attempts, "slot_id")

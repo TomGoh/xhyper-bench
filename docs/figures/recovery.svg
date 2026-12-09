@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="634" viewBox="0 0 960 634" role="img" aria-labelledby="title desc">
+  <title id="title">已发出操作的中断与恢复时序</title>
+  <desc id="desc">控制端先提交 prepared 和 issued，再交付同一操作。若交付后控制端中断，恢复时只查询原回执。得到回执后先发布原始证据，再在事务内登记观察并按清理状态释放资源；无法确认时保留占用。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#26746c"/></marker>
+    <style>
+      text{font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif;fill:#153543}
+      .heading{font-size:23px;font-weight:bold}.actor{font-size:19px;font-weight:bold}.msg{font-size:17px}.note{font-size:16px}
+      .lane{stroke:#a6b7be;stroke-width:1.5;stroke-dasharray:5 5}.send{stroke:#26746c;stroke-width:2.5;marker-end:url(#arrow);fill:none}.reply{stroke-dasharray:6 4}
+    </style>
+  </defs>
+  <rect width="960" height="634" rx="12" fill="#fff"/>
+  <text class="heading" x="28" y="40">控制端在交付后中断时，如何避免重复执行</text>
+  <g fill="#edf6f5" stroke="#50918d">
+    <rect x="38" y="62" rx="8" width="196" height="46"/><rect x="373" y="62" rx="8" width="214" height="46"/><rect x="726" y="62" rx="8" width="196" height="46"/>
+  </g>
+  <g class="actor" text-anchor="middle"><text x="136" y="92">控制端 / engine</text><text x="480" y="92">账本与原始证据</text><text x="824" y="92">适配器 / 接收端</text></g>
+  <path class="lane" d="M136 108V572 M480 108V572 M824 108V572"/>
+  <g class="send">
+    <path d="M136 163H478"/><path d="M136 218H478"/><path d="M136 272H822"/>
+    <path d="M480 380H138"/><path d="M136 430H822"/><path class="reply" d="M824 474H138"/><path d="M136 524H478"/>
+  </g>
+  <g class="msg" text-anchor="middle">
+    <text x="308" y="150">登记操作 ID、预留资源，提交 prepared</text>
+    <text x="308" y="205">提交 issued，允许交付</text>
+    <text x="660" y="259">apply(operation)</text>
+    <text x="307" y="367">resume 读回未确认的操作</text>
+    <text x="660" y="417">inspect(原 operation)</text>
+    <text x="660" y="461">返回已有回执和证据</text>
+    <text x="307" y="511">先发布原始字节，再登记回执</text>
+  </g>
+  <rect x="38" y="294" width="884" height="40" rx="5" fill="#fff5dd" stroke="#cc9b46"/>
+  <text class="note" x="480" y="320" text-anchor="middle">控制端在收到回执前中断。接收端可能已经执行，账本保留资源占用。</text>
+  <rect x="38" y="572" width="884" height="43" rx="6" fill="#f2f5f7"/>
+  <text class="note" x="480" y="599" text-anchor="middle">清理已确认时释放资源。回执或清理仍未知时保留占用，后续 resume 再次核对。</text>
+</svg>

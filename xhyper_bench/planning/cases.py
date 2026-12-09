@@ -1,4 +1,7 @@
-"""Expand suites, type-check case parameters and freeze the selected metric descriptors."""
+"""从有序的用例选择或套件展开用例，冻结参数、指标定义和执行要求。
+
+此阶段只校验注册信息。能力与资源需要等目标确定后再绑定，因此中间结果同时保存原描述符和可导出的用例字段。
+"""
 import copy
 from dataclasses import dataclass
 
@@ -7,6 +10,19 @@ from .validation import checked_value, descriptor_digest, fail, lookup, positive
 
 
 def _parameters(specs, values, path):
+    """为一个用例应用参数输入和描述符默认值，并校验最终类型。
+
+    Args:
+        specs: 参数名到类型与默认值描述符的映射。
+        values: 已合并场景与用例选择的显式参数值。
+        path: 用于报告参数错误的字段前缀。
+
+    Returns:
+        经检查的参数字典。没有输入及默认值的可选参数省略。
+
+    Raises:
+        PlanError: 参数未声明、必填值缺失或参数值违反类型、范围等约束。
+    """
     for key in values.keys() - specs.keys():
         fail(f'{path}.{key}', 'unknown parameter')
     result = {}
@@ -19,6 +35,19 @@ def _parameters(specs, values, path):
 
 
 def _metrics(specs, scenario_roles, path):
+    """校验用例对各项指标的定义，使报告可以解释后续的实际读数。
+
+    Args:
+        specs: 指标名到描述符的字典，可为空。
+        scenario_roles: 场景中允许作为指标来源的角色。
+        path: 指标组的字段路径，错误消息会附指标名及无效字段。
+
+    Returns:
+        保留原字段的深拷贝。支持用 version 表示指标版本。若同时给出 metric_version，两者必须一致。
+
+    Raises:
+        PlanError: 指标名、版本、单位、方向、可选角色或窗口无效。
+    """
     if not isinstance(specs, dict):
         fail(path, 'expected mapping from metric names to descriptors')
     for name, desc in specs.items():
@@ -41,12 +70,31 @@ def _metrics(specs, scenario_roles, path):
 
 @dataclass(frozen=True)
 class ResolvedCase:
+    """把后续绑定目标所需的本地用例定义与可写入计划的字段放在一起。
+
+    Attributes:
+        descriptor: 注册时的原始用例描述符，供目标绑定读取能力和排他资源。
+        record: 含选定版本、有效参数、超时、适配器名称、角色、指标和 case_sha256 的字典。
+    """
     # Keep local requirements alongside the portable fields until the case is bound to a target.
     descriptor: dict
     record: dict
 
 
 def resolve_cases(author, scenario, registry):
+    """按声明顺序解析直接选择的用例或指定版本的套件。
+
+    Args:
+        author: 已通过结构检查的计划，含 cases 或 suite。
+        scenario: 提供角色列表、用例参数默认输入与场景名的 Scenario。
+        registry: 登记了套件、用例和适配器的 Registry。
+
+    Returns:
+        有序的 ResolvedCase 列表，各项供后续目标绑定和结果计划中的 cases 使用。
+
+    Raises:
+        PlanError: 用例 ID 重复、版本或适配器未知，场景或角色不兼容，或套件、参数、指标、超时无效。
+    """
     scene_name = scenario.name
     scene = scenario.descriptor
     roles = scenario.roles

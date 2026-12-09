@@ -1,4 +1,8 @@
-"""Orchestrate plan validation, descriptor resolution and slot scheduling."""
+"""编排计划解析，将作者输入、注册描述符和本地目标清单组合为实验快照。
+
+各阶段依次处理结构、场景、用例、目标绑定和区组顺序。这里分配计划标识并复制
+最终数据。变更阶段顺序时需同步核对计划格顺序、输入错误的定位和快照字段。
+"""
 import copy
 import uuid
 
@@ -11,7 +15,19 @@ from .validation import descriptor_digest, fail
 
 
 def resolve_plan(author: dict, inventory: dict, registry: Registry) -> dict:
-    """Freeze a fresh experiment. Order is determined solely by blocks, orders and cases."""
+    """解析一份可交付执行的实验计划，并为这次展开分配新的 UUID。
+
+    Args:
+        author: 符合 v1 输入模式的字典，声明场景、用例或套件、变体、区组及配对方式。
+        inventory: 含 targets 和 artifact_sets 的本地清单，可包含资源别名。
+        registry: 已由调用方填充的描述符及适配器注册表。
+
+    Returns:
+        含 plan_id、变体、用例和有序 slots 的深拷贝。调用方可继续用 frozen 模块绑定扩展清单并写盘。
+
+    Raises:
+        PlanError: 输入结构、引用、Profile、产物标识或调度约束未通过规划校验。
+    """
     if not isinstance(author, dict) or not isinstance(inventory, dict):
         fail('plan/inventory', 'expected JSON objects')
     validate_author_plan(author)

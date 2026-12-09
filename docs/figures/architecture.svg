@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="492" viewBox="0 0 960 492" role="img" aria-labelledby="title desc">
+  <title id="title">xhyper-bench 的模块与数据流</title>
+  <desc id="desc">规划器把计划、清单与插件展开为冻结计划。执行引擎和接收端交换操作与回执，保存账本和证据。导出器产生可携带的快照，报告器从快照独立计算结果。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#426373"/></marker>
+    <style>
+      text{font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif;fill:#153543}
+      .heading{font-size:24px;font-weight:bold}.name{font-size:21px;font-weight:bold}.detail{font-size:16px}.verb{font-size:15px;fill:#3a5b67}
+      .step{fill:#edf6f5;stroke:#50918d}.data{fill:#f3f5f7;stroke:#8598a3}.card{stroke-width:1.5;rx:8}
+      .flow{fill:none;stroke:#426373;stroke-width:2.5;marker-end:url(#arrow)}.both{marker-start:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="960" height="492" rx="12" fill="#fff"/>
+  <text class="heading" x="28" y="40">一次实验的数据流</text>
+  <g class="flow">
+    <path d="M286 108H351"/><path d="M606 108H671"/>
+    <path d="M802 148V174H480V208"/>
+    <path class="both" d="M353 255H287"/><path class="both" d="M607 255H672"/>
+    <path d="M158 303V361"/><path d="M286 405H351"/><path d="M606 405H671"/>
+  </g>
+  <text class="verb" x="585" y="168">run 读取冻结计划</text>
+  <text class="verb" x="172" y="341">export 读取一致修订</text>
+  <g text-anchor="middle">
+    <rect class="data card" x="28" y="68" width="256" height="80"/><text class="name" x="156" y="101">实验输入</text><text class="detail" x="156" y="129">计划、目标清单、扩展入口</text>
+    <rect class="step card" x="356" y="68" width="248" height="80"/><text class="name" x="480" y="101">planning</text><text class="detail" x="480" y="129">选择 Profile，绑定并排程</text>
+    <rect class="data card" x="676" y="68" width="256" height="80"/><text class="name" x="804" y="101">冻结计划</text><text class="detail" x="804" y="129">计划格、配置来源、扩展摘要</text>
+    <rect class="data card" x="28" y="213" width="256" height="88"/><text class="name" x="156" y="248">账本与证据目录</text><text class="detail" x="156" y="277">状态、资源占用、原始字节</text>
+    <rect class="step card" x="356" y="213" width="248" height="88"/><text class="name" x="480" y="248">engine</text><text class="detail" x="480" y="277">调度、登记、恢复与核验</text>
+    <rect class="step card" x="676" y="213" width="256" height="88"/><text class="name" x="804" y="248">适配器与接收端</text><text class="detail" x="804" y="277">apply 执行，inspect 查回执</text>
+    <rect class="step card" x="28" y="366" width="256" height="80"/><text class="name" x="156" y="399">export</text><text class="detail" x="156" y="427">核对文件，发布快照</text>
+    <rect class="data card" x="356" y="366" width="248" height="80"/><text class="name" x="480" y="399">可复制的导出目录</text><text class="detail" x="480" y="427">计划、数据表、证据与摘要</text>
+    <rect class="step card" x="676" y="366" width="256" height="80"/><text class="name" x="804" y="399">reporting</text><text class="detail" x="804" y="427">判断可比性，计算覆盖率与差值</text>
+  </g>
+</svg>

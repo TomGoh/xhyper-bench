@@ -1,4 +1,8 @@
-"""Durable benchmark execution. See Engine for the controller entry points."""
+"""提供已冻结实验计划的执行、恢复和快照接口。
+
+调用方从本包导入 Engine，向它传入同一控制端的状态目录。引擎将操作意图和资源占用写入
+SQLite，将原始证据保存在计划目录。适配器负责在目标上执行操作并按操作标识查询回执。
+"""
 from .controller import Engine
 
 __all__ = ["Engine"]

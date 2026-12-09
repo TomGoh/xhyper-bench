@@ -1,9 +1,27 @@
-"""Validate plan membership, ownership and references between exported tables."""
+"""对已解码的快照进行跨表一致性校验。
+
+模块在内存中索引计划格、尝试、操作、事件和证据。校验覆盖冻结计划中的格、
+重试父记录、观测唯一性，以及每条引用指向的记录与所属尝试。它由快照读取器
+在完成文件摘要和行数检查后调用。
+"""
 from ..files import encoded
 from .format import TABLES
 
 
 def _index(rows, key):
+    """使用指定字段把记录列表索引为单值映射。
+
+    Args:
+        rows: 已解码的表记录序列。
+        key: 每行中可用于建立索引的主键字段。
+
+    Returns:
+        从主键值到原始行的字典，便于在其余表中解析引用。
+
+    Raises:
+        ValueError: 主键为 None 或重复。
+        KeyError: 行缺少主键字段。
+    """
     result = {}
     for row in rows:
         value = row[key]
@@ -14,6 +32,16 @@ def _index(rows, key):
 
 
 def validate_links(snap):
+    """核对计划成员、重试链以及事件、证据与操作的归属。
+
+    Args:
+        snap: 已通过文件层校验的快照字典，含计划与全部记录表。
+
+    Raises:
+        ValueError: 主键、观测键或格内尝试序号重复；冻结字段不一致；重试
+            引用同格以外或序号不更早的尝试；行所指的计划、格或引用归属不符。
+        KeyError: 行缺少用于连接或校验的必填字段。
+    """
     slots = _index(snap["slots"], "slot_id")
     attempts = _index(snap["attempts"], "attempt_id")
     operations = _index(snap["operations"], "operation_id")

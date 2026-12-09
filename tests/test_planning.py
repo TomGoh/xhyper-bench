@@ -1,3 +1,8 @@
+"""用内存中的注册表、清单和作者计划验证 v1 规划器。
+
+测试在每次展开前调整一项输入，核对输出格、来源、标识和字段定位消息。
+覆盖目标别名、角色事实、配对和诊断规则，适配器对象仅用于验证注册引用。
+"""
 import copy
 import json
 import unittest
@@ -7,7 +12,17 @@ from xhyper_bench.planning import PlanError, Registry, resolve_plan
 
 
 class PlannerTests(unittest.TestCase):
+    """构造可重复的双角色、双变体计划，覆盖解析成功与拒绝无效计划的路径。
+
+    Attributes:
+        registry: 测试专用注册表，含模拟适配器、场景和多个 Profile。
+        cases: 保留顺序的两个用例选择条目。
+        author: 可就地修改后重新解析的作者输入。
+        target: 清单中的目标对象，修改角色事实将影响下一次绑定。
+        inventory: 目标、产物及资源别名的清单。
+    """
     def setUp(self):
+        """为每个测试重新登记场景、两个版本化用例和套件，再生成共享目标与不同产物的双变体计划。"""
         r = self.registry = Registry()
         r.adapters['synthetic'] = object()
         r.scenarios['test'] = {'roles': ['host', 'guest'], 'condition_policy': {'host.mode': 'must_match'},
@@ -40,9 +55,18 @@ class PlannerTests(unittest.TestCase):
             'resource_aliases': {'main': 'serial', 'second': 'main'}}
 
     def plan(self):
+        """用测试此刻持有的三组输入重新展开计划，便于比较修改前后的结果。
+
+        Returns:
+            新计划的字典，每次成功调用都会得到新的 plan_id。
+
+        Raises:
+            PlanError: 当前测试构造了无效输入或不兼容的注册条目。
+        """
         return resolve_plan(self.author, self.inventory, self.registry)
 
     def test_suite_order_and_identity(self):
+        """按不对称区组展开套件，检查六格顺序、UUID、能力缺项、产物和归并后的资源，并确认本地凭据字段未进入计划。"""
         p = self.plan()
         self.assertEqual(str(uuid.UUID(p['plan_id'])), p['plan_id'])
         self.assertNotEqual(p['plan_id'], self.plan()['plan_id'])
@@ -59,7 +83,13 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(self.plan()['slots'][0]['missing_capabilities'], [])
 
     def test_profile_layers_and_role_facts(self):
+        """对独立的 Host 和 Guest 角色应用基础、平台、场景与用户设置，再逐次核对有效值、来源和 Profile 版本。"""
         def settings():
+            """以当前测试配置重新解析并取出首格的角色 Profile。
+
+            Returns:
+                按角色索引的 Profile 字典，可观察本轮覆盖对最终值的影响。
+            """
             return self.plan()['slots'][0]['profiles']
         prof = settings()
         self.assertEqual(prof['host']['id'], 'platform')
@@ -75,6 +105,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(settings()['host']['id'], 'generic')
 
     def test_profile_ambiguity_and_explicit_selection(self):
+        """制造两个同级匹配的 Profile，检查自动选择报告歧义、显式选择可消歧，以及角色不兼容时的拒绝路径。"""
         self.registry.profiles['other'] = self.registry.profiles['platform']
         with self.assertRaisesRegex(PlanError, 'ambiguous.*other.*platform'):
             self.plan()
@@ -85,6 +116,7 @@ class PlannerTests(unittest.TestCase):
             self.plan()
 
     def test_semantic_errors(self):
+        """逐项替换作者输入中的版本、条件、角色、覆盖项或区组，确认每个无效计划都抛出指明原因的 PlanError。"""
         for label, patch, error in [
                 ('version', {'schema_version': True}, 'schema_version'),
                 ('unknown', {'unknown': 'x'}, 'unknown field'),
@@ -103,6 +135,7 @@ class PlannerTests(unittest.TestCase):
                 resolve_plan({**self.author, **patch}, self.inventory, self.registry)
 
     def test_cases_rejected(self):
+        """通过显式用例列表构造重复 ID、未知版本及无效参数，再替换所需角色，核对各项规划错误。"""
         del self.author['suite']
         for desc, error in [(self.cases * 2, 'duplicate case_id'),
                             ([{**self.cases[0], 'case_version': 7}], 'unknown'),
@@ -117,6 +150,7 @@ class PlannerTests(unittest.TestCase):
             self.plan()
 
     def test_unqualified_os_is_not_evidence_for_another_role(self):
+        """移除逐角色事实并只标注 Host，确认 Guest 自动回退，同时拒绝显式选择缺少目标事实支持的 Guest Profile。"""
         self.target.pop('roles')
         self.target['role'] = 'host'
         self.registry.profiles['linux-guest'] = {'version': 1, 'match': {'role': 'guest', 'os': 'linux'}}
@@ -126,6 +160,7 @@ class PlannerTests(unittest.TestCase):
             self.plan()
 
     def test_explicit_generic_profile_and_unit_compatibility(self):
+        """检验显式指定基础 Profile 可以消除歧义，再令上一层重定义设置单位，确认不兼容的单位在展开时被拒绝。"""
         self.registry.profiles['alternate'] = self.registry.profiles['generic']
         self.author['role_profiles'] = {'host': 'alternate'}
         self.assertEqual(self.plan()['slots'][0]['profiles']['host']['id'], 'alternate')
@@ -136,6 +171,7 @@ class PlannerTests(unittest.TestCase):
             self.plan()
 
     def test_metric_descriptor_must_resolve_before_execution(self):
+        """依次注册非法版本、单位、方向和作用域，确认规划会拒绝。最后检查完整的合法指标定义随格保留。"""
         case = self.registry.cases['two', 2]
         definition = {'metric_version': 1, 'unit': 'ms', 'direction': 'lower', 'role': 'host'}
         for specs, error in [([], 'mapping'), ({'latency': {}}, 'metric_version'),
@@ -150,10 +186,12 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(self.plan()['slots'][0]['metrics']['latency'], definition)
 
     def test_duplicate_registration_from_extension(self):
+        """通过映射的 update 方法注册已有用例键，检查统一的重复注册保护也覆盖这种写法。"""
         with self.assertRaisesRegex(PlanError, 'duplicate cases'):
             self.registry.cases.update({('one', 2): {}})
 
     def test_missing_bindings_and_alias_cycle(self):
+        """依次构造资源别名环、错误摘要和缺失产物，核对规划异常是否指出具体的来源或字段。"""
         self.inventory['resource_aliases']['serial'] = 'main'
         with self.assertRaisesRegex(PlanError, 'cycle'):
             self.plan()
@@ -166,6 +204,7 @@ class PlannerTests(unittest.TestCase):
             self.plan()
 
     def test_pairing_unit_and_observers(self):
+        """把一个变体切到另一稳定目标以触发配对失败，然后切换独立模式，检查诊断观察器只在诊断分析集中可用。"""
         self.inventory['targets']['other'] = {**copy.deepcopy(self.target), 'stable_id': 'unit.4'}
         self.author['variants']['b']['target'] = 'other'
         with self.assertRaisesRegex(PlanError, 'paired'):

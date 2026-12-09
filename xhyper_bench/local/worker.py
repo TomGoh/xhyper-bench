@@ -1,4 +1,7 @@
-"""Apply process-local settings, check them, then measure the extension callback."""
+"""在工作进程内按顺序探测目标、应用预设、执行校准短测和正式测量。
+
+started.json 发布后通过管道通知监督进程切换时限。回调完成后发布 outcome.json；最终 receipt.json 由监督进程结合退出和超时事实生成。
+"""
 
 import os
 import time
@@ -9,6 +12,16 @@ from .protocol import receipt
 
 
 def _prepare(module, slot, before):
+    """运行可选的 prepare，然后重读事实、能力和产物身份，与计划格的期望值核对。
+
+    Args:
+        module: 已校验的插件模块，至少提供 probe。
+        slot: 含各角色设置、目标标识、产物摘要及缺失能力的计划格。
+        before: 首次只读探测结果，保留在本次 preflight 证据内。
+
+    Returns:
+        (ready, context)。context 给出实际身份、逐项检查和准备前后数据，以及不匹配字段和缺失能力列表。
+    """
     if hasattr(module, "prepare"):
         module.prepare(slot)
     after = module.probe(slot)
@@ -31,6 +44,16 @@ def _prepare(module, slot, before):
 
 
 def _calibrate(module, slot, checks):
+    """调用可选的主动短测，检查结果格式和键的唯一性，再将短测证据追加到 checks。
+
+    Args:
+        module: 可选择定义 calibrate(slot) 的插件。
+        slot: 已完成配置读回的计划格。
+        checks: 本次可变的条件证据列表，原有键与校准键必须互异。
+
+    Raises:
+        ValueError: 校准结果不是列表，或行缺少合法键、值、状态，或出现重复键。
+    """
     if not hasattr(module, "calibrate"):
         return
     smoke = module.calibrate(slot)
@@ -47,6 +70,22 @@ def _calibrate(module, slot, checks):
 
 
 def _measure(module, operation, context, directory, sender):
+    """持久化开始时间和身份，通知监督进程后执行 exercise，再记录回调返回的单调时钟终点。
+
+    Args:
+        module: 提供 exercise(operation) 的扩展模块。
+        operation: 待执行的完整操作请求。
+        context: 预检和校准记录，其中的实际身份及 checks 会进入启动标记。
+        directory: started.json 的写入目录。
+        sender: 通知监督进程切换计时预算的管道写端。
+
+    Returns:
+        端点回执，含用例返回的完成标记、指标、可选原因和 finished_ns。
+
+    Raises:
+        ValueError: 用例返回的 completed 不是布尔值。
+        KeyError: 用例返回值缺少 metrics 等必需字段。
+    """
     start = {key: context[key] for key in ("actual_target_id", "actual_artifact_sha256", "checks")}
     start["start_ns"] = time.monotonic_ns()
     publish(directory / "started.json", encoded(start))
@@ -63,6 +102,16 @@ def _measure(module, operation, context, directory, sender):
 
 
 def execute(directory, sender):
+    """在独立子进程中读取请求并执行各阶段。首次目标身份不匹配会记录先决条件失败；校验与回调抛出的异常交由监督进程从退出状态处理。
+
+    Args:
+        directory: 本操作的接收目录，函数从中读取 request.json 并发布 outcome.json。
+        sender: 由父进程继承的启动通知写端描述符。
+
+    Raises:
+        ValueError: 插件摘要或返回格式无效，或结果文件内容冲突。
+        OSError: 本次操作所需的文件或管道无法访问。
+    """
     request = read_json(directory / "request.json")
     operation = request["operation"]
     slot = operation["slot"]

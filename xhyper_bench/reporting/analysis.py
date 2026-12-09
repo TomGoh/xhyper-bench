@@ -1,4 +1,8 @@
-"""Select references across revisions and assemble one result per plan."""
+"""选择各计划内的参考变体并组织版本化报告。
+
+分析入口先从输入目录中取每个计划的最高有效修订。每个计划独立分类观测、
+计算覆盖率，并将拥有同一签名的观测交给估计器。报告同时保留输入的尝试和核验记录。
+"""
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -11,6 +15,19 @@ from .observations import classify_observations
 
 
 def _plan_report(snapshot, path, reference):
+    """把单一修订的观测、覆盖率和各签名组的估计汇成报告。
+
+    Args:
+        snapshot: 经过验证和修订选择的内存快照。
+        path: 该快照的来源目录，记录在报告中供复核。
+        reference: 已解析到本计划的参考变体标识，None 时只汇总各变体。
+
+    Returns:
+        单计划报告字典。observations 保持原始测量顺序，groups 按签名的规范字节排序。
+
+    Raises:
+        ValueError: 计划的配对模式不受支持，或指标数值形态不合法。
+    """
     plan = snapshot["plan"]
     if plan["pairing"] not in ("paired", "independent"):
         raise ValueError(f"unsupported pairing {plan['pairing']}")
@@ -33,7 +50,20 @@ def _plan_report(snapshot, path, reference):
 
 
 def report(directories: list[Path], reference: str | None = None) -> dict:
-    """Read verified exports only. A plan-local block ID never joins two plans."""
+    """从一个或多个独立快照目录构造可追溯的分项报告。
+
+    Args:
+        directories: 至少一个快照目录。相同计划只分析其中最高的有效修订。
+        reference: 可选的变体名或 plan_id/variant_id。无参考时仍输出各变体的统计。
+
+    Returns:
+        正常结果含规则版本、分析口径、参考候选和逐计划报告。若同名参考命中
+        多个计划且缺少统一的预期产物摘要，则返回 ambiguous_reference 和候选列表。
+
+    Raises:
+        ValueError: 没有输入、指定参考不存在、修订冲突、快照校验失败或数值形态无效。
+        OSError: 无法读取输入快照。
+    """
     if not directories:
         raise ValueError("report requires a snapshot directory")
     snapshots = latest_snapshots(directories)
