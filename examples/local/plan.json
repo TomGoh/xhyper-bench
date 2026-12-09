@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "scenario": "fixture",
+  "variants": {
+    "reference": {"target": "local", "artifact_set": "fixture"},
+    "repeat": {"target": "local", "artifact_set": "fixture"}
+  },
+  "suite": {"suite_id": "smoke", "suite_version": 1},
+  "blocks": [
+    {"block_id": "first", "variant_order": ["reference", "repeat"]},
+    {"block_id": "second", "variant_order": ["repeat", "reference"]}
+  ],
+  "pairing": "paired"
+}

@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "scenario": "qemu.host-only",
+  "variants": {
+    "merged": {"target": "worker-a", "artifact_set": "merged-bundle"},
+    "candidate": {"target": "worker-a", "artifact_set": "candidate-bundle"},
+    "previous": {"target": "worker-a", "artifact_set": "previous-bundle"}
+  },
+  "role_profiles": {"worker": "auto", "host": "qemu-virt.linux"},
+  "condition_policy": {
+    "worker.qemu.accel": "must_match",
+    "host.kernel.identity": "must_match",
+    "xhyper.image.sha256": "allowed_to_vary"
+  },
+  "cases": [{"case_id": "qemu.host-cycle", "case_version": 1}],
+  "blocks": [
+    {"block_id": "round-1", "variant_order": ["merged", "candidate", "previous"]},
+    {"block_id": "round-2", "variant_order": ["candidate", "previous", "merged"]},
+    {"block_id": "round-3", "variant_order": ["previous", "merged", "candidate"]}
+  ],
+  "pairing": "paired", "max_attempts_per_slot": 1
+}

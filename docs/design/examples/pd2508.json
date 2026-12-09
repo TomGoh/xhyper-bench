@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "scenario": "pd2508.desktop",
+  "variants": {
+    "pkvm": {"target": "pd-unit-a", "artifact_set": "compare-pkvm"},
+    "xhyper": {"target": "pd-unit-b", "artifact_set": "compare-xhyper"}
+  },
+  "role_profiles": {"host": "pd2508.android", "guest": "auto"},
+  "condition_policy": {
+    "host.kernel.identity": "must_match",
+    "guest.base_disk.sha256": "must_match",
+    "guest.balloon.enabled": "must_match",
+    "host.crosvm.sha256": "allowed_to_vary",
+    "guest.ram.resident_bytes": "record_only"
+  },
+  "cases": [{
+    "case_id": "pd2508.desktop-cycle", "case_version": 1,
+    "parameters": {"start_class": "repeat", "dwell_anchor": "desktop_action_ack", "dwell_s": 600}
+  }],
+  "blocks": [
+    {"block_id": "round-1", "variant_order": ["pkvm", "xhyper"]},
+    {"block_id": "round-2", "variant_order": ["xhyper", "pkvm"]}
+  ],
+  "pairing": "independent"
+}

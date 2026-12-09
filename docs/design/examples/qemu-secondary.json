@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "scenario": "qemu.secondary-linux",
+  "variants": {
+    "parent": {"target": "worker-a", "artifact_set": "parent-secondary-bundle"},
+    "candidate": {"target": "worker-a", "artifact_set": "candidate-secondary-bundle"}
+  },
+  "role_profiles": {"worker": "auto", "host": "qemu-virt.linux", "guest": "auto"},
+  "condition_policy": {
+    "worker.qemu.accel": "must_match",
+    "host.kernel.identity": "must_match",
+    "host.crosvm.sha256": "must_match",
+    "guest.kernel.identity": "must_match",
+    "guest.initrd.sha256": "must_match",
+    "xhyper.image.sha256": "allowed_to_vary"
+  },
+  "cases": [{
+    "case_id": "qemu.secondary-reclaim", "case_version": 1,
+    "parameters": {"guest_mem_mib": 256, "vcpus": 2, "touch_mib": 64, "shutdown_mode": "guest-poweroff-force"}
+  }],
+  "blocks": [
+    {"block_id": "round-1", "variant_order": ["parent", "candidate"]},
+    {"block_id": "round-2", "variant_order": ["candidate", "parent"]}
+  ],
+  "pairing": "paired"
+}

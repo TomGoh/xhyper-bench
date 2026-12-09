@@ -1,0 +1,15 @@
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14"]
+build-backend = "uv_build"
+
+[project]
+name = "xhyper-bench"
+version = "0.1.0"
+description = "Reproducible multi-variant performance experiments"
+requires-python = ">=3.10"
+
+[project.scripts]
+xhyper-bench = "xhyper_bench.cli:main"
+
+[tool.uv.build-backend]
+module-root = ""

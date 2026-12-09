@@ -1,0 +1,14 @@
+{
+  "targets": {
+    "local": {
+      "stable_id": "local-fixture",
+      "platform": "fixture",
+      "os": "linux"
+    }
+  },
+  "artifact_sets": {
+    "fixture": {
+      "sha256": "de3c8f878e0a5c196ef402c0390c1196bddd0f6bd7238e8ead7b9a6e0c04f7f4"
+    }
+  }
+}
