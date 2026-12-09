@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 import unittest
 import uuid
+from unittest.mock import patch
 
 from xhyper_bench.engine import Engine
 
@@ -53,7 +54,7 @@ class Scripted:
 
 def blocked_controller(root, p, boundary, ready, release):
     # The sender may die before/after the independent receiver records a start.
-    from xhyper_bench import engine
+    from xhyper_bench.engine import attempts, evidence
 
     class Receiver:
         def apply(self, op):
@@ -69,14 +70,14 @@ def blocked_controller(root, p, boundary, ready, release):
                 release.wait(15)
             return receipt()
 
-    class Barriers(Engine):
-        def _issue(self, db, a, op):
-            if boundary == "prepared":
-                ready.set()
-                release.wait(15)
-            super()._issue(db, a, op)
+    issue = attempts.issue
+    publish = evidence.publish_file
 
-    publish = engine._publish
+    def issue_and_pause(db, attempt, operation):
+        if boundary == "prepared":
+            ready.set()
+            release.wait(15)
+        issue(db, attempt, operation)
 
     def publish_and_pause(path, data):
         publish(path, data)
@@ -84,8 +85,8 @@ def blocked_controller(root, p, boundary, ready, release):
             ready.set()
             release.wait(15)
 
-    engine._publish = publish_and_pause
-    Barriers(root).run(p, {"test": Receiver()})
+    with patch.object(attempts, "issue", issue_and_pause), patch.object(evidence, "publish_file", publish_and_pause):
+        Engine(root).run(p, {"test": Receiver()})
 
 
 class EngineTests(unittest.TestCase):
@@ -218,6 +219,9 @@ class EngineTests(unittest.TestCase):
                 r = receipt()
                 r["metrics"][0]["value"] = n
                 yield r
+            r = receipt()
+            del r["metrics"][0]["upper"]  # Live receipts explicitly carry null bounds.
+            yield r
             for field in ("checks", "metrics"):
                 r = receipt()
                 r[field].append(copy.deepcopy(r[field][0]))

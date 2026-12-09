@@ -14,6 +14,18 @@
 
 完整的注册示例含一个 Profile、一个用例和一个套件。新增扩展可以使用同样的入口从仓库外加载。 [示例扩展](../examples/local/plugin.py) · [可用输入格式](design/plan-v1.schema.json)
 
+## 修改框架机制时从哪里入手
+
+| 要修改的行为 | 代码入口 | 用什么验证 |
+| --- | --- | --- |
+| 匹配平台与 OS、选择 Profile 或合并设置 | [profiles.py](../xhyper_bench/planning/profiles.py) 选择 Profile，[inventory.py](../xhyper_bench/planning/inventory.py) 提取目标各角色的事实。 | `tests/test_planning.py` |
+| 修改用例参数、套件展开或区组顺序 | [cases.py](../xhyper_bench/planning/cases.py) 解析用例及指标定义，[slots.py](../xhyper_bench/planning/slots.py) 将同一批用例绑定到变体，按区组排程。 | `tests/test_planning.py` |
+| 接入新的目标或虚拟机后端 | 后端实现 [OperationAdapter](../xhyper_bench/adapters.py) 的 `apply` 和 `inspect`，通过 `register` 加入注册表。可选的 `probe` 提供只读检查。现有本地后端将[工作进程](../xhyper_bench/local/worker.py)与负责时限和清理的[监督进程](../xhyper_bench/local/supervisor.py)分开。 | `tests/test_cli.py` 验证插件接入、超时与恢复。 |
+| 改变重试、资源占用、恢复或证据入账 | [scheduler.py](../xhyper_bench/engine/scheduler.py) 决定下一次运行或恢复哪个操作，[attempts.py](../xhyper_bench/engine/attempts.py) 管理尝试和占用，[operations.py](../xhyper_bench/engine/operations.py) 负责交付操作及收取回执。 | `tests/test_engine.py` 包含强制终止控制端的恢复测试。 |
+| 修改数值形态、快照或报告算法 | [measurements.py](../xhyper_bench/measurements.py) 定义实时回执与历史快照共用的数值规则。[export](../xhyper_bench/export/) 管理磁盘格式和完整性校验。离线分析读取通过校验的快照，[observations.py](../xhyper_bench/reporting/observations.py) 判定可比性，[coverage.py](../xhyper_bench/reporting/coverage.py) 计算覆盖率，[estimators.py](../xhyper_bench/reporting/estimators.py) 计算差值与区间。 | `tests/test_reporting.py` |
+
+在仓库根目录可以用 `uv run --locked python -m unittest discover -s tests -p test_engine.py` 单独验证执行引擎。外部插件从 `xhyper_bench.planning`、`xhyper_bench.engine` 或 `xhyper_bench.local` 导入所需的公开类型，包内部的文件分工可以继续演进。
+
 ## 本地适配器与目标回执
 
 内置 `LocalAdapter(state_root, __file__)` 适用于前台程序和**只影响本次工作进程**的预设。该适配器使用 Linux 的 pidfd 接口监控子进程，每次尝试分配私有工作目录。扩展按以下顺序提供回调：

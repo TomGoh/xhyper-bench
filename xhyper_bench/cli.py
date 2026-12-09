@@ -5,10 +5,11 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from .engine import Engine
-from .extensions import load_extension
-from .files import digest, encoded, publish, read_json
+from .adapters import inspect_targets
+from .extensions import register_extensions
+from .files import read_json
 from .planning import Registry, resolve_plan
+from .planning.frozen import read_frozen_plan, write_frozen_plan
 
 
 def _arguments(argv):
@@ -34,68 +35,47 @@ def _arguments(argv):
     return parser.parse_args(argv)
 
 
-def _registry(args, expected=None):
-    registry = Registry()
-    manifests = []
-    if expected is not None and len(expected) != len(args.plugin):
-        raise ValueError("supply the extension files used when resolving the plan")
-    for i, path in enumerate(args.plugin):
-        pin = expected[i] if expected is not None else None
-        if pin and path.name != pin["file"]:
-            raise ValueError(f"expected extension {pin['file']}, got {path.name}")
-        module, sha = load_extension(path, pin["sha256"] if pin else None)
-        module.register(registry, state_root=args.state_root.resolve())
-        manifests.append({"file": path.name, "sha256": sha})
-    return registry, manifests
-
-
 def _brief(snap):
     return {"plan_id": snap["plan"]["plan_id"], "revision": snap["revision"],
             "state": snap["state"], "slots": dict(Counter(s["state"] for s in snap["slots"])),
             "attempts": len(snap["attempts"])}
 
 
-def _verify_frozen(plan):
-    if not isinstance(plan, dict):
-        raise ValueError("expected a resolved experiment plan")
-    content = {k: v for k, v in plan.items() if k != "content_sha256"}
-    if plan.get("content_sha256") != digest(encoded(content)):
-        raise ValueError("resolved plan digest mismatch; expand the author input again")
+def _adapters(args, plan):
+    registry = Registry()
+    register_extensions(registry, args.plugin, args.state_root, plan["extensions"])
+    return registry.adapters
 
 
 def dispatch(args):
-    if args.command == "plan":
-        registry, manifests = _registry(args)
-        plan = resolve_plan(read_json(args.input), read_json(args.inventory), registry)
-        plan["extensions"] = manifests
-        plan["content_sha256"] = digest(encoded(plan))
-        publish(args.out, encoded(plan))
-        return {"plan_id": plan["plan_id"], "slots": len(plan["slots"]), "out": str(args.out)}
     if args.command == "report":
         from .reporting import report
         return report(args.directories, args.reference)
+    if args.command == "plan":
+        registry = Registry()
+        extensions = register_extensions(registry, args.plugin, args.state_root)
+        plan = resolve_plan(read_json(args.input), read_json(args.inventory), registry)
+        write_frozen_plan(args.out, plan, extensions)
+        return {"plan_id": plan["plan_id"], "slots": len(plan["slots"]), "out": str(args.out)}
+    if args.command in ("inspect", "run"):
+        plan = read_frozen_plan(args.plan)
+        adapters = _adapters(args, plan)
+        if args.command == "inspect":
+            return inspect_targets(plan, adapters)
+        from .engine import Engine
+        return _brief(Engine(args.state_root).run(plan, adapters))
+
+    from .engine import Engine
+    engine = Engine(args.state_root)
+    if args.command == "resume":
+        plan = engine.snapshot(args.plan_id)["plan"]
+        return _brief(engine.resume(args.plan_id, _adapters(args, plan)))
     if args.command == "export":
         from .export import export_snapshot
-        snap = Engine(args.state_root).snapshot(args.plan_id)
-        export_snapshot(snap, args.state_root / "runs" / args.plan_id, args.out)
+        snap = engine.snapshot(args.plan_id)
+        export_snapshot(snap, engine.evidence_root(args.plan_id), args.out)
         return {**_brief(snap), "out": str(args.out)}
-    if args.command == "resume":
-        engine = Engine(args.state_root)
-        plan = engine.snapshot(args.plan_id)["plan"]
-        registry, _ = _registry(args, plan["extensions"])
-        return _brief(engine.resume(args.plan_id, registry.adapters))
-    plan = read_json(args.plan)
-    _verify_frozen(plan)
-    registry, _ = _registry(args, plan["extensions"])
-    if args.command == "run":
-        return _brief(Engine(args.state_root).run(plan, registry.adapters))
-    checks = []
-    for slot in plan["slots"]:
-        adapter = registry.adapters[slot["adapter"]]
-        observed = adapter.probe(slot) if hasattr(adapter, "probe") else None
-        checks.append({"slot_id": slot["slot_id"], "expected_target_id": slot["target_id"],
-                       "expected_artifact_sha256": slot["artifact"]["sha256"], "observed": observed})
-    return {"plan_id": plan["plan_id"], "slots": checks}
+    raise ValueError(f"unknown command: {args.command}")
 
 
 def main(argv=None):

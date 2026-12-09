@@ -37,6 +37,21 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def mkdir_durable(directory):
+    if not directory.exists():
+        mkdir_durable(directory.parent)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        sync_directory(directory.parent)
+
+
 def publish(path, data, *, replace=False):
     """Publish only complete bytes. By default refuse a conflicting existing file."""
     path = Path(path)
@@ -55,10 +70,6 @@ def publish(path, data, *, replace=False):
                 except FileExistsError:
                     if path.read_bytes() != data:
                         raise ValueError(f"conflicting file: {path}") from None
-            fd = os.open(path.parent, os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            sync_directory(path.parent)
         finally:
             tmp.unlink(missing_ok=True)

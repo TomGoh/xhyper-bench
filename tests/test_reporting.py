@@ -2,6 +2,8 @@ import copy
 import hashlib
 import json
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -203,6 +205,29 @@ class ReportingTest(unittest.TestCase):
         effect = self.result("A")["groups"][0]["comparisons"]["B"]
         self.assertEqual(effect["median_95pct_interval"], [1, 6])
         self.assertEqual(effect["difference"]["value"], 3.5)
+
+    def test_read_export_without_controller_or_publication_backend(self):
+        self.attempt(self.slot("A", "one"), 12)
+        path = self.save()
+        # An offline reader can use a copied snapshot with neither the ledger
+        # backend nor the export publisher available in its interpreter.
+        code = (
+            "import sys\n"
+            "sys.modules['sqlite3'] = None\n"
+            "sys.modules['xhyper_bench.export.publication'] = None\n"
+            "from xhyper_bench.cli import main\n"
+            "raise SystemExit(main())\n"
+        )
+        run = subprocess.run([sys.executable, "-c", code, "report", str(path)],
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["plans"][0]["observations"][0]["value"], 12)
+
+    def test_exported_point_can_omit_null_bounds(self):
+        self.attempt(self.slot("A", "one"), 12)
+        del self.snap["metrics"][0]["lower"], self.snap["metrics"][0]["upper"]
+        observation, = self.result()["observations"]
+        self.assertEqual((observation["eligibility"], observation["value"]), ("eligible", 12))
 
     def test_bad_numeric_values_are_never_points(self):
         self.attempt(self.slot("A", "one"), False)
