@@ -4,20 +4,43 @@
 
 ## 适配器边界
 
-推荐平台适配器实现五阶段 `StagedAdapter` 协议，并可通过插件入口 `register(registry, *, state_root, inventory=None)` 接收运行期 `--inventory` 本地连接绑定；传统单步后端仍兼容 `OperationAdapter`（`apply` / `inspect`）。
+本节约定当前框架调用后端的方式。下文的 PD2508 和 QEMU 路径是待接入的平台设计。控制端通过 `register(registry, *, state_root, inventory=None)` 提供本地连接配置，后端负责在现场核实目标。示例见[扩展指南](../extensions.md)。
 
-| 接口 | 输入、动作与返回 |
+### 单次尝试
+
+| 接口 | 责任与返回 |
 | --- | --- |
-| `probe(slot)` | 只读探测已解析角色、目标身份、产物与多组件摘要（`actual_artifact_components`，跨阶段不可逆追踪并透传）、当前能力、`host_boot_id` / `guest_instance_id` 与环境事实。CLI `inspect` 按 `(adapter, target_id, variant_id, artifact_sha256, case_id, case_version, profiles, components)` 去重调用；执行引擎在提交 `issued` 前先探测，失败保持 `prepared`/`waiting` 不耗预算。 |
-| `apply_preset(operation, before)` | 按 Profile 的 `required` / `best_effort` / `record_only` 规则应用预设、回读验证并执行可选校准短测；调用 `prepare` 前即落盘本地 WAL，并通过引擎注入的 `set_checkpoint(fn)` 深度合并嵌套 `applied`、保留首次记录的 `previous` 且不被终态 `{ready: True}` 抹除（`finally` 保证 `set_checkpoint(None)`），敏感本地环境变量隔离存放于 `0o600` 的 `receivers/<op_id>/private_env.json`（账本与报告仅留 `env_keys` 与符号化恢复结果）；受主线程 `SIGALRM` 的 `stage_timeouts.preset_s` 约束。 |
-| `run_case(operation, preset_state)` | 消费已落盘的操作意图、载荷散列、资源代次与 `timeout_s`，在隔离作用域内运行正式负载，校验请求绑定（`plan_id`/`attempt_id`/`operation_id`/`payload_sha256`）及严格 `bool` 的 `ready`/`completed`，返回启动状态、观察终点、退出状态与运行期检查行。 |
-| `collect(operation, run_result, preset_state)` | 无论成功、超时或错误均采集指标、检查行与原始证据；支持直接交付本地文件 `Path` 由引擎在 `cleanup_and_restore` 之前即分块流式落入 `raw/`（避免大 trace、串口日志常驻内存或被清理删除），跨阶段同键异内容证据按 `<stage>/<key>` 命名并改写 `evidence_refs`，省略 `evidence_refs` 的指标仅默认绑定测量阶段证据（无则为空列表 `[]`）；受 `stage_timeouts.collect_s` 约束。 |
-| `cleanup_and_restore(operation, preset_state, run_result)` | 在每次尝试的 `finally` 与控制端崩溃后的 Slot 边界恢复中必达执行：清理残留进程/VM/TAP、按前值还原预设并检测第三方改写；已产生副作用时，缺失/空/非字典清理返回规范为 `held_unknown`，任意 `mismatch`/`fail` 恢复检查阻止 `verified`（降级为 `held_unknown`），重复回放相同 `held_unknown` 恢复保持幂等；受 `stage_timeouts.cleanup_s` 约束。 |
-| 可选 `open_session` / `close_session` | 由调度器在取得整个连续会话的固定资源并集独占 `claims`（后续格不收缩，向 `open_session` 传入 `slot` 深拷贝）后按 `(block_id, variant_id)` 打开并在同区组变体的连续格间复用启动/设备会话，跨格保持资源占用直至 `close_session` 确认完成；若 `close_session` 失败或崩溃未确认，保持占用（`held_unknown`/`draining`）。 |
+| `probe(slot)` | 只读返回实际目标、产物身份、能力、启动标识与必要事实。目标不符时不进入预设。 |
+| `apply_preset(operation, before)` | 写前登记、应用并回读设置，按 Profile 执行校准。返回布尔值 `ready`、条件检查和预设证据。目标切换或前提失败时跳过负载。 |
+| `run_case(operation, preset_state)` | 执行一次工作量，返回布尔值 `completed`、起止状态和退出来源。必要时通过检查点登记本次作业。 |
+| `collect(operation, run_result, preset_state)` | 读取目标日志，返回指标、检查和测量证据。若提供 `metrics`，该列表就是最终指标集合。 |
+| `cleanup_and_restore(operation, preset_state, run_result)` | 终止本次作业并核实后代退出，按归属恢复设置，返回 `cleanup_state` 和检查证据。恢复时 `run_result=None`，可能没有预设记录。 |
 
-控制端持有 `plan_id → block_id → slot_id → attempt_id`，每格还带 `variant_id`、`instance_id`、`case_id` 及用例版本。每个逻辑动作有唯一 `operation_id` 并冻结其 `adapter_protocol`（`staged`/`legacy`，恢复时协议不匹配则以 `protocol_mismatch` 保持挂起），查询或恢复同一动作沿用原标识。源日志如果没有这些字段，适配器保存**怎样把原生标识关联到操作**，例如管理器持有的 VM 名称/CID、子进程 PID 与启动时刻、同一串口流的偏移或本轮挑战值。记录观察者、事件主体、资源和时钟域。有限 `stage_timeouts` 要求主线程 `SIGALRM`（非主线程抛出 `StageTimeoutUnsupportedError`），返回后复核 `deadline_ns` 防止吞掉 `TimeoutError` 并保留/恢复外层 `ITIMER_REAL` 间隔。接收端无法区分两个启动请求或清理未确认时，账本保留 `held_unknown` 并继续占用相应资源。 [执行协议](execution.md)
+后端接收独立副本，阶段间通过返回值和 `set_checkpoint(fn)` 传递状态。显式提供的计划、尝试、操作标识和载荷摘要必须与原请求相符。这些约束同样适用于增量检查点、检查行和指标行。目标和产物身份的矛盾会永久保留。负载和取证报告的同一启动或 Guest 实例必须一致。组件可以分阶段补充，同一组件的不同摘要构成冲突。检查点只接收可公开的 JSON，私有恢复记录由后端保存。每次改变设备前都须等待相应前值持久化。
 
-首版将条件写入 `checks.jsonl`，按用例、角色、目标、阶段、时间窗口和受影响指标引用。以下示例使用 `must_match`、`allowed_to_vary` 和 `record_only`。适配器提供原值和证据，报告器根据指标定义确定比较资格。校准只验证环境与采集能力，候选路径变慢时仍记录原始时延。
+引擎在清理前接管测量证据。取证失败也会尝试清理。后端须能重复执行恢复，在没有可靠依据时返回 `held_unknown`。原始日志若没有操作标识，须记录原生实例、启动身份、序号或文件偏移与操作的对应关系。
+
+### 跨格会话
+
+同一适配器、区组和变体的连续计划格可实现 `open_session(context)` 与 `close_session(context, handle)`。引擎先取得整段资源并集，登记 `session_id` 后才调用打开钩子。后端应在创建外部对象时就绑定此标识。上下文包含会话标识、计划、区组、变体、后端、目标、首格和整段资源列表。使用可往返 JSON 的公开句柄，连接凭据保存在本机。
+
+关闭成功可返回 `True` 或 `{"closed": True, "session_id": context["session_id"]}`。正常持有句柄的旧实现也可无返回值。明确失败、异常、超时和矛盾回执均保持占用。打开期间中断、句柄为空或无法序列化时，恢复端须按 `session_id` 重查外部对象，返回包含相同标识的明确关闭证明。无法重查时不得放锁。关闭钩子和一次尝试的恢复钩子必须能各自独立重入。
+
+### 时间预算
+
+用例默认值、作者计划和单项选择按顺序覆盖 `stage_timeouts` 的同名字段。各项为正整数秒，未配置时使用后端默认值。会话预算取首格。后端应同时设置底层传输和作业超时。
+
+| 字段 | 执行责任 |
+| --- | --- |
+| `queue_s` | 可选 `wait_for_capacity(slot)` 只读等待外部容量，返回 `True` 才继续。首次等待发生在申请资源前。未就绪时格进入 `waiting`，既有的 `prepared` 操作保持原占用。 |
+| `open_session_s`、`close_session_s` | 分别限制打开和关闭钩子，恢复关闭也遵守同一预算。 |
+| `probe_s`、`preset_s` | 限制探测和预设。检查点提交期间推迟超时异常，提交后检查剩余时间。 |
+| `boot_s` | 由负责进程的后端限制工作进程启动。本地缺省使用 `prepare_timeout_s`。 |
+| `timeout_s` | 用例的独立字段。默认限制 `run_case`。声明 `manages_case_timeout=True` 的后端自行监督正式观察，本地后端以此区分启动和测量时间。 |
+| `collect_s` | 限制采集钩子。原始文件应在交接期间保持稳定。 |
+| `stop_s`、`cleanup_s` | 后端限制进程停止与后代核实，本地停止预算默认 2 秒。引擎另对整个清理钩子计时。 |
+
+控制端通过主线程计时器限制同步钩子，非主线程不执行带有限时的调用。底层阻塞调用可能延迟返回。超时只能证明观察预算已耗尽，不能证明外部作业已经退出。远端部署需要额外实现稳定作业身份、查询、停止和终态证明。
 
 ## PD2508 的输入和有效配置
 

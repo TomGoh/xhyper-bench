@@ -3,6 +3,7 @@
 prepare、hold 和 finish 复用调用方写事务。issue 单独提交发出意图，之后才能调用后端。
 每次授权重试均保留新旧尝试的标识、顺序与资源记录。
 """
+from copy import deepcopy
 import json
 from uuid import uuid4
 
@@ -144,15 +145,16 @@ def issue(db, attempt, operation):
 
 def save_preset_state(db, attempt, operation, preset_state):
     """在正式负载启动前持久化已应用预设的前值快照，供异常中断后的清理还原阶段读取。"""
+    snapshot = deepcopy(preset_state)
     with store.transaction(db):
-        operation["preset_state"] = preset_state
-        _save(db, attempt, operation)
+        _save(db, attempt, {**operation, "preset_state": snapshot})
         store.append_event(
             db, attempt["plan_id"], "preset_applied",
             slot_id=attempt["slot_id"], attempt_id=attempt["attempt_id"],
             operation_id=operation["operation_id"],
             applied_keys=sorted((preset_state or {}).get("applied", {}).keys()),
         )
+    operation["preset_state"] = snapshot
 
 
 def _save(db, attempt, operation):
@@ -191,10 +193,10 @@ def hold(db, attempt, operation, reason):
                        operation_id=operation["operation_id"], slot_id=attempt["slot_id"], reason=reason)
 
 
-def finish(db, attempt, operation, receipt, budget, *, keep_claims=False):
+def finish(db, attempt, operation, receipt, budget):
     """应用通过校验的回执，与观测写入同一事务地决定资源释放和本格后续状态。
 
-    清理为 held_unknown 或仍处于会话跨格持有期（keep_claims=True）时继续保留占用，
+    清理为 held_unknown 或仍处于会话跨格持有期时继续保留占用，
     其余情况下释放本尝试全部占用，按完成标记和尝试编号将格置为 completed、exhausted 或 pending。
 
     Args:
@@ -203,7 +205,6 @@ def finish(db, attempt, operation, receipt, budget, *, keep_claims=False):
         operation: 当前操作，保存规范化回执及证据散列。
         receipt: 已校验的回执，其中 evidence 已转为名称到 SHA-256 的映射。
         budget: 每格最大尝试次数，用于判断未完成的尝试能否再次执行。
-        keep_claims: 为真时由调用方在会话结束时统一释放已记录尝试的资源占用。
     """
     optional_keys = ("host_boot_id", "guest_instance_id", "actual_artifact_components")
     for key in ("completed", "observation_end", "start_state", "target_state", "target_exit",
@@ -216,8 +217,7 @@ def finish(db, attempt, operation, receipt, budget, *, keep_claims=False):
     operation.pop("reason", None)
     operation["receipt"] = receipt
     _save(db, attempt, operation)
-    if not held and not keep_claims:
-        db.execute("UPDATE claims SET released=1 WHERE owner=? AND released=0", (attempt["attempt_id"],))
+    release_claims_if_recorded(db, attempt["attempt_id"])
     state = ("held_unknown" if held else "completed" if attempt["completed"] else
              "exhausted" if attempt["attempt_no"] >= budget else "pending")
     store.set_slot_state(db, attempt["plan_id"], attempt["slot_id"], state, "cleanup_unknown" if held else None)
@@ -286,13 +286,15 @@ def has_unresolved_sessions(db, pid):
 
 
 def release_claims_if_recorded(db, owner_attempt_id):
-    """仅当指定尝试已进入 recorded 终态时释放其会话保留的资源占用（绝不释放 held_unknown/未完成占用）。"""
-    row = db.execute(
-        "SELECT json_extract(data,'$.state') AS state FROM attempts WHERE id=?",
+    """仅在尝试已记录且所属会话全部关闭后释放。调用者必须持有账本写事务。"""
+    return db.execute(
+        """UPDATE claims SET released=1
+           WHERE owner=? AND released=0
+             AND EXISTS (SELECT 1 FROM attempts a WHERE a.id=claims.owner
+                         AND json_extract(a.data,'$.state')='recorded')
+             AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.owner=claims.owner AND s.state<>'closed')""",
         (owner_attempt_id,),
-    ).fetchone()
-    if row is not None and row["state"] == "recorded":
-        db.execute("UPDATE claims SET released=1 WHERE owner=? AND released=0", (owner_attempt_id,))
+    ).rowcount
 
 
 def _has_unclosed_session_events(db, pid):
@@ -350,7 +352,7 @@ def cleanup_abandoned_session_claims(db, pid, adapters=None):
         )
         if has_hooks:
             continue
-        db.execute("UPDATE claims SET released=1 WHERE owner=? AND released=0", (owner,))
-        released_owners.append(owner)
+        if release_claims_if_recorded(db, owner):
+            released_owners.append(owner)
     if released_owners:
         store.append_event(db, pid, "session_abandoned", owners=released_owners)

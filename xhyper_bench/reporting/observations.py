@@ -8,8 +8,9 @@ Profile 中声明为 best_effort 的设置默认始终核验读回并将已验�
 """
 from collections import defaultdict
 
+from .coverage import cleanup_pending
 from ..files import encoded
-from ..measurements import is_sha256_hex, validate_clock_domain, validate_values
+from ..measurements import is_control_evidence_path, is_sha256_hex, validate_clock_domain, validate_values
 
 UNIT_ALIASES = {
     None: "target",
@@ -44,21 +45,6 @@ def _profile_settings(slot):
 
 MEASUREMENT_STAGE_WINDOWS = ("preflight", "runtime", "collect")
 _NON_MEASUREMENT_STAGES = frozenset({"cleanup", "cleanup_and_restore", "restore", "recovery"})
-
-
-def _is_control_evidence_path(path):
-    """判断证据路径是否属于控制面生命周期/清理/恢复记录，不能充当正式指标的测量来源。"""
-    if not isinstance(path, str) or not path:
-        return True
-    parts = [p for p in path.split("/") if p]
-    if not parts:
-        return True
-    rel_parts = parts[3:] if len(parts) >= 4 and parts[0] == "attempts" and parts[2] == "raw" else parts
-    if not rel_parts:
-        return True
-    if rel_parts[-1] == "lifecycle.json":
-        return True
-    return rel_parts[0] in ("cleanup", "recovery") or "cleanup" in rel_parts[:-1] or "recovery" in rel_parts[:-1]
 
 
 def _match_checks(checks, key, owner_role, metric):
@@ -98,106 +84,47 @@ def _conditions(checks, policy, metric, conflicted_paths, profile_settings):
         以实际值进入分组签名与 degraded_conditions；所有 Profile required 项均独立复核。
     """
     values, missing, conflicts, degraded = {}, [], [], {}
-    for key, rule in policy.items():
-        if rule != "must_match":
-            continue
-        if key in profile_settings:
-            owner_role, setting = profile_settings[key]
-            is_soft = setting.get("enforcement", "required") in ("best_effort", "record_only")
-        else:
-            owner_role = key.split(".", 1)[0]
-            is_soft = False
-        allowed_statuses = ("verified", "match", "pass", "degraded") if is_soft else ("verified", "match", "pass")
-        conflict_statuses = ("mismatch", "fail") if is_soft else ("mismatch", "fail", "degraded")
-        applicable = _match_checks(checks, key, owner_role, metric)
-        usable = [
-            r for r in applicable
-            if r.get("value") not in (None, "unknown")
-            and r.get("evidence_refs")
-            and not conflicted_paths.intersection(r["evidence_refs"])
-            and r.get("status", "verified") in allowed_statuses
-        ]
-        distinct = {encoded(r["value"]) for r in usable}
-        if len(distinct) > 1 or any(r.get("status") in conflict_statuses for r in applicable):
-            conflicts.append(key)
-        elif len(distinct) != 1 or len(usable) != len(applicable):
-            missing.append(key)
-        else:
-            values[key] = usable[0]["value"]
-            if is_soft and any(r.get("status") == "degraded" for r in usable):
-                degraded[key] = usable[0]["value"]
-
-    for key, (owner_role, setting) in profile_settings.items():
+    required_keys = [key for key, rule in policy.items() if rule == "must_match"]
+    for key in dict.fromkeys([*required_keys, *profile_settings]):
+        role, setting = profile_settings.get(key, (key.split(".", 1)[0], {}))
         enforcement = setting.get("enforcement", "required")
-        has_expected = "value" in setting
-        expected_val = setting.get("value")
-        in_policy = policy.get(key) == "must_match"
-        if enforcement == "required":
-            if in_policy:
-                if key in values and has_expected and encoded(values[key]) != encoded(expected_val):
-                    if key not in conflicts:
-                        conflicts.append(key)
-                continue
-            applicable = _match_checks(checks, key, owner_role, metric)
-            usable = [
-                r for r in applicable
-                if r.get("value") not in (None, "unknown")
-                and r.get("evidence_refs")
-                and not conflicted_paths.intersection(r["evidence_refs"])
-                and r.get("status", "verified") in ("verified", "match", "pass")
-            ]
-            distinct = {encoded(r["value"]) for r in usable}
-            if len(distinct) > 1 or any(r.get("status") in ("mismatch", "fail", "degraded") for r in applicable):
-                if key not in conflicts:
-                    conflicts.append(key)
-            elif len(distinct) != 1 or len(usable) != len(applicable):
-                if key not in missing:
-                    missing.append(key)
-            elif has_expected and encoded(usable[0]["value"]) != encoded(expected_val):
-                if key not in conflicts:
-                    conflicts.append(key)
-        elif enforcement in ("best_effort", "record_only"):
-            policy_rule = policy.get(key)
-            if in_policy:
-                if key in values and has_expected and encoded(values[key]) != encoded(expected_val):
-                    degraded[key] = values[key]
-                continue
-            applicable = _match_checks(checks, key, owner_role, metric)
-            usable = [
-                r for r in applicable
-                if r.get("value") not in (None, "unknown")
-                and r.get("evidence_refs")
-                and not conflicted_paths.intersection(r["evidence_refs"])
-                and r.get("status", "verified") in ("verified", "match", "pass", "degraded")
-            ]
-            distinct = {encoded(r["value"]) for r in usable}
-            is_degraded = any(r.get("status") == "degraded" for r in applicable) or (
-                bool(usable) and has_expected and any(encoded(r["value"]) != encoded(expected_val) for r in usable)
-            )
-            has_conflict = len(distinct) > 1 or any(r.get("status") in ("mismatch", "fail") for r in applicable)
-            if enforcement == "record_only" or policy_rule in ("allowed_to_vary", "record_only"):
-                if has_conflict:
-                    degraded[key] = "drifted"
-                elif not applicable or len(distinct) != 1 or len(usable) != len(applicable):
-                    degraded[key] = "unknown"
-                elif is_degraded:
-                    degraded[key] = usable[0]["value"]
-                continue
-            if has_conflict:
-                if key not in conflicts:
-                    conflicts.append(key)
-                if is_degraded or len(distinct) > 1:
-                    degraded[key] = "drifted"
-            elif len(distinct) != 1 or len(usable) != len(applicable):
-                if key not in missing:
-                    missing.append(key)
-                if is_degraded:
-                    degraded[key] = "unknown"
-            else:
-                actual_val = usable[0]["value"]
-                values[key] = actual_val
-                if is_degraded:
-                    degraded[key] = actual_val
+        soft = enforcement in ("best_effort", "record_only")
+        rule = policy.get(key)
+        optional = soft and rule != "must_match" and (
+            enforcement == "record_only" or rule in ("allowed_to_vary", "record_only")
+        )
+        accepted = ("verified", "match", "pass", "degraded") if soft else ("verified", "match", "pass")
+        rejected = ("mismatch", "fail") if soft else ("mismatch", "fail", "degraded")
+        applicable = _match_checks(checks, key, role, metric)
+        usable = [
+            row for row in applicable
+            if row.get("value") not in (None, "unknown")
+            and row.get("evidence_refs")
+            and not conflicted_paths.intersection(row["evidence_refs"])
+            and row.get("status", "verified") in accepted
+        ]
+        distinct = {encoded(row["value"]) for row in usable}
+        if len(distinct) > 1 or any(row.get("status") in rejected for row in applicable):
+            if not optional:
+                conflicts.append(key)
+            if soft:
+                degraded[key] = "drifted"
+            continue
+        if not usable or len(usable) != len(applicable):
+            if not optional:
+                missing.append(key)
+            if soft:
+                degraded[key] = "unknown"
+            continue
+
+        actual = usable[0]["value"]
+        differs = "value" in setting and encoded(actual) != encoded(setting["value"])
+        if not soft and differs:
+            conflicts.append(key)
+        if soft and (differs or any(row.get("status") == "degraded" for row in usable)):
+            degraded[key] = actual
+        if rule == "must_match" or (soft and not optional):
+            values[key] = actual
 
     return values, missing, conflicts, degraded
 
@@ -224,6 +151,62 @@ def _replication_unit_id(unit_kind, slot, attempt):
     return None
 
 
+def _check_identity(slot, attempt, definition, missing, conflicts):
+    """目标和总摘要对所有指标生效。组件默认为全集，可按指标显式选择子集。"""
+    if not attempt.get("actual_target_id"):
+        missing.append("actual_target_id")
+    elif slot.get("target_id") != attempt["actual_target_id"]:
+        conflicts.append("actual_target_id")
+    expected_artifact = slot.get("artifact", {}).get("sha256")
+    if not expected_artifact or not attempt.get("actual_artifact_sha256"):
+        missing.append("artifact_identity")
+    elif attempt["actual_artifact_sha256"] != expected_artifact:
+        conflicts.append("artifact_identity")
+    expected = slot.get("artifact", {}).get("components") or {}
+    required = definition.get("required_components", expected)
+    actual = attempt.get("actual_artifact_components")
+    if actual is not None and not isinstance(actual, dict):
+        conflicts.append("artifact_components")
+    elif required and actual is None:
+        missing.append("artifact_components")
+    else:
+        for name in sorted(required):
+            digest = actual.get(name)
+            if not isinstance(digest, str) or not digest.strip():
+                missing.append(f"artifact_component:{name}")
+            elif not is_sha256_hex(digest) or digest != expected.get(name):
+                conflicts.append(f"artifact_component:{name}")
+
+    identity_issues = attempt.get("identity_issues")
+    if isinstance(identity_issues, list):
+        for issue in identity_issues:
+            if isinstance(issue, str) and issue and issue not in conflicts:
+                conflicts.append(issue)
+    elif identity_issues:
+        conflicts.append("identity_issues")
+
+
+def _check_metric(row, definition, missing, conflicts):
+    """核对测量协议和端点。未采到端点与实测端点不符分别标记。"""
+    for field, expected in (("metric_version", definition.get("metric_version", definition.get("version"))),
+                            ("unit", definition.get("unit"))):
+        if expected is None or encoded(row.get(field)) != encoded(expected):
+            conflicts.append(field)
+    for field in ("role", "window"):
+        if field in definition and row.get(field) != definition[field]:
+            conflicts.append(field)
+
+    for field in ("start_event", "end_event"):
+        if field in definition:
+            if row.get(field) is None:
+                missing.append(field)
+            elif row[field] != definition[field]:
+                conflicts.append(field)
+    allowed = definition.get("allowed_observation_kinds")
+    if allowed is not None and row["observation_kind"] not in allowed:
+        conflicts.append("observation_kind")
+
+
 def _classify(row, slot, attempt, plan, checks, conflicted_paths):
     """检查一条观测的可比条件，生成分组签名并列出所有排除理由。
 
@@ -240,58 +223,24 @@ def _classify(row, slot, attempt, plan, checks, conflicted_paths):
         exclusions 还覆盖非授权首试、受污染中断、部分清理、不支持的汇总、观测不完整及删失等情形。
     """
     definition = slot.get("metrics", {}).get(row["metric_id"])
-    profile_settings = _profile_settings(slot)
+    registered = isinstance(definition, dict)
+    if not registered:
+        definition = {}
+    policy = plan["condition_policy"].copy()
+    policy.update(dict.fromkeys(definition.get("required_conditions", ()), "must_match"))
     conditions, missing, conflicts, degraded = _conditions(
-        checks, plan["condition_policy"], row, conflicted_paths, profile_settings,
+        checks, policy, row, conflicted_paths, _profile_settings(slot),
     )
+    if not registered:
+        conflicts.append("unregistered_metric")
     raw_evidence_refs = row.get("evidence_refs") or []
-    measurement_evidence_refs = [ref for ref in raw_evidence_refs if not _is_control_evidence_path(ref)]
+    measurement_evidence_refs = [ref for ref in raw_evidence_refs if not is_control_evidence_path(ref)]
     if not measurement_evidence_refs:
         missing.append("metric_evidence")
     if conflicted_paths.intersection(raw_evidence_refs):
         missing.append("conflicting_metric_evidence")
-    if not attempt.get("actual_target_id"):
-        missing.append("actual_target_id")
-    elif slot.get("target_id") != attempt["actual_target_id"]:
-        conflicts.append("actual_target_id")
-    expected_artifact = slot.get("artifact", {}).get("sha256")
-    if not expected_artifact or not attempt.get("actual_artifact_sha256"):
-        missing.append("artifact_identity")
-    elif attempt["actual_artifact_sha256"] != expected_artifact:
-        conflicts.append("artifact_identity")
-    expected_components = slot.get("artifact", {}).get("components")
-    actual_components = attempt.get("actual_artifact_components")
-    if isinstance(expected_components, dict) and expected_components:
-        if actual_components is None:
-            missing.append("artifact_components")
-        elif not isinstance(actual_components, dict):
-            conflicts.append("artifact_components")
-        else:
-            for comp_name, exp_sha in sorted(expected_components.items()):
-                act_sha = actual_components.get(comp_name)
-                if not isinstance(act_sha, str) or not act_sha.strip():
-                    missing.append(f"artifact_component:{comp_name}")
-                elif not is_sha256_hex(act_sha.lower()) or act_sha.lower() != str(exp_sha).lower():
-                    conflicts.append(f"artifact_component:{comp_name}")
-    elif actual_components is not None and not isinstance(actual_components, dict):
-        conflicts.append("artifact_components")
-    identity_issues = attempt.get("identity_issues")
-    if isinstance(identity_issues, list):
-        for issue in identity_issues:
-            if isinstance(issue, str) and issue and issue not in conflicts:
-                conflicts.append(issue)
-    elif identity_issues:
-        conflicts.append("identity_issues")
-    if not isinstance(definition, dict):
-        conflicts.append("unregistered_metric")
-        definition = {}
-    for field, expected in (("metric_version", definition.get("metric_version", definition.get("version"))),
-                            ("unit", definition.get("unit"))):
-        if expected is None or encoded(row.get(field)) != encoded(expected):
-            conflicts.append(field)
-    for field in ("role", "window"):
-        if field in definition and row.get(field) != definition[field]:
-            conflicts.append(field)
+    _check_identity(slot, attempt, definition, missing, conflicts)
+    _check_metric(row, definition, missing, conflicts)
 
     raw_unit = _first_not_none(
         definition.get("independent_unit"),
@@ -314,6 +263,9 @@ def _classify(row, slot, attempt, plan, checks, conflicted_paths):
         excluded.append("outside_authorized_first_attempts")
     if attempt.get("observation_end") in ("interrupted", "observer_lost"):
         excluded.append("interrupted_attempt")
+    pending = cleanup_pending(attempt)
+    if pending:
+        excluded.append("cleanup_pending")
     if attempt.get("cleanup_state") == "partial":
         excluded.append("partial_cleanup")
     if unit_kind is None:
@@ -350,6 +302,7 @@ def _classify(row, slot, attempt, plan, checks, conflicted_paths):
                        "guest_instance_id": attempt.get("guest_instance_id"),
                        "independent_unit": unit_kind or raw_unit, "replication_unit_id": unit_id,
                        "degraded_conditions": degraded,
+                       "cleanup_pending": pending, "provisional": pending,
                        "eligibility": eligibility, "exclusions": excluded}
 
 

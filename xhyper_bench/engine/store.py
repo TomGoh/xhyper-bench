@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE TABLE IF NOT EXISTS observations(
  attempt TEXT REFERENCES attempts, kind TEXT, id TEXT, data TEXT NOT NULL,
  PRIMARY KEY(attempt,kind,id));
+CREATE TABLE IF NOT EXISTS pending_evidence(
+ attempt TEXT REFERENCES attempts, name TEXT, sha TEXT NOT NULL,
+ PRIMARY KEY(attempt,name));
 CREATE TABLE IF NOT EXISTS sessions(
  id TEXT PRIMARY KEY, plan TEXT REFERENCES plans,
  adapter TEXT NOT NULL, block_id TEXT NOT NULL, variant_id TEXT NOT NULL,

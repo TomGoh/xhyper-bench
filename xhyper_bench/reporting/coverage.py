@@ -70,6 +70,45 @@ def _rate(successes, total, pending, interrupted=0):
     }
 
 
+def cleanup_pending(attempt):
+    """旧快照可省略清理字段。明确挂起或尚未入账的尝试不能成为正式样本。"""
+    if attempt.get("state") in ("preparing", "observing", "held_unknown"):
+        return True
+    return attempt.get("cleanup_state", "not_needed") not in ("not_needed", "verified", "partial")
+
+
+def snapshot_status(snapshot):
+    """清理状态影响计分，计划关闭决定当前修订是否可以用于正式趋势比较。"""
+    count = sum(map(cleanup_pending, snapshot["attempts"]))
+    state = snapshot.get("state")
+    finalized = state == "closed" and count == 0
+    return {
+        "revision": snapshot["revision"], "state": state,
+        "provisional": not finalized, "finalized": finalized,
+        "cleanup_pending": bool(count), "cleanup_pending_attempts": count,
+    }
+
+
+def _can_run(slot):
+    return slot.get("state") not in ("cancelled", "completed", "exhausted", "skipped")
+
+
+def first_attempt_coverage(slots, attempts_by_slot):
+    """按格计算首试覆盖。计划、变体和实际条件组共用同一分母规则。"""
+    completed = pending = interrupted = unstarted = 0
+    for slot in slots:
+        attempts = attempts_by_slot[slot["slot_id"]]
+        first = next((a for a in attempts if a["authorized"] and a["attempt_no"] == 1), None)
+        unstarted += not attempts
+        if first is None:
+            pending += not attempts and _can_run(slot)
+        else:
+            completed += first["completed"] is True
+            pending += _pending(first)
+            interrupted += _interrupted(first)
+    return _rate(completed, len(slots), pending, interrupted), unstarted
+
+
 def _coverage(slots, attempts, attempts_by_slot):
     """计算同一组计划格的首试、所有尝试及重试后三种完成口径。
 
@@ -82,21 +121,15 @@ def _coverage(slots, attempts, attempts_by_slot):
         三种完成比例、未授权数、没有尝试记录的格数、启动与观测末端分布，
         以及每个计划格的标识、状态、原因和关联尝试列表。
     """
-    first_success = final_success = 0
-    first_pending = final_pending = 0
-    first_interrupted = final_interrupted = 0
+    first, unstarted = first_attempt_coverage(slots, attempts_by_slot)
+    final_success = final_pending = final_interrupted = 0
     rows = []
     for slot in slots:
         slot_attempts = attempts_by_slot[slot["slot_id"]]
         authorized = [a for a in slot_attempts if a["authorized"]]
-        first = next((a for a in authorized if a["attempt_no"] == 1), None)
-        first_success += bool(first and first["completed"] is True)
-        can_run = slot.get("state") not in ("cancelled", "completed", "exhausted", "skipped")
-        first_pending += _pending(first) if first else (not slot_attempts and can_run)
-        first_interrupted += bool(first and _interrupted(first))
         done = any(a["completed"] is True for a in authorized)
         final_success += done
-        is_final_pending = (not done) and (can_run or any(_pending(a) for a in authorized))
+        is_final_pending = (not done) and (_can_run(slot) or any(_pending(a) for a in authorized))
         final_pending += is_final_pending
         if (not done) and (not is_final_pending) and authorized:
             latest_auth = max(authorized, key=lambda a: a["attempt_no"])
@@ -108,7 +141,7 @@ def _coverage(slots, attempts, attempts_by_slot):
                      "instance_id": instance_id,
                      "attempt_ids": [a["attempt_id"] for a in slot_attempts]})
     return {
-        "first_attempt": _rate(first_success, len(rows), first_pending, first_interrupted),
+        "first_attempt": first,
         "all_attempts": _rate(
             sum(a["completed"] is True for a in attempts),
             len(attempts),
@@ -117,7 +150,8 @@ def _coverage(slots, attempts, attempts_by_slot):
         ),
         "after_retries": _rate(final_success, len(rows), final_pending, final_interrupted),
         "unauthorized_attempts": sum(not a["authorized"] for a in attempts),
-        "unstarted_slots": sum(not row["attempt_ids"] for row in rows),
+        "unstarted_slots": unstarted,
+        "cleanup_pending_attempts": sum(map(cleanup_pending, attempts)),
         "start_states": dict(Counter(a.get("start_state", "unknown") for a in attempts)),
         "observation_ends": dict(Counter(a.get("observation_end") or "ongoing" for a in attempts)),
         "slots": rows,

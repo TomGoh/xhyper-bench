@@ -9,697 +9,196 @@ Slot 边界调用 cleanup_and_restore 清理残留进程并还原预设，把该
 interrupted（不计分），释放资源后按预算重试或推进下一格。
 同时保留对传统 OperationAdapter（apply / inspect）的兼容。
 """
-import hashlib
+from copy import deepcopy
 import json
-from pathlib import Path
 import sqlite3
 
-from ..adapters import call_with_timeout, is_staged_adapter, pause_stage_timeout
+from ..adapters import call_with_timeout, is_staged_adapter, stage_timeouts
 from ..files import digest, encoded
-from . import attempts, evidence, receipts, store
+from . import attempts, evidence, receipts, stages, store
+from .stage_evidence import StageEvidence, attempt_base, recover_files, restore_checks
+from .stages import first
 
 
-def _first_not_none(*values):
-    """返回首个非 None 值，全部为 None 时返回 None。"""
-    for value in values:
-        if value is not None:
-            return value
-    return None
+def _failure(reason, *, started=False):
+    return dict(completed=False, observation_end="interrupted" if started else "prerequisite",
+                start_state="unknown" if started else "not_started",
+                target_state="unknown" if started else "not_started",
+                target_exit=None, reason_code=reason)
 
 
-def _json_safe_preset(preset):
-    """剥离原始字节与路径证据，生成可持久化到 SQLite 账本的预设状态快照。"""
-    if not isinstance(preset, dict):
-        return {}
-    return {k: v for k, v in preset.items() if k != "evidence"}
-
-
-def _merge_preset_state(base, patch):
-    """非破坏式合并预设状态，保留恢复句柄以及 applied 中首次记录的 previous 前值。"""
-    merged = dict(base) if isinstance(base, dict) else {}
-    clean = _json_safe_preset(patch)
-    for key, value in clean.items():
-        if key == "applied":
-            if not isinstance(value, dict):
-                if key not in merged:
-                    merged[key] = value
-                continue
-            existing_applied = dict(merged["applied"]) if isinstance(merged.get("applied"), dict) else {}
-            for ak, av in value.items():
-                if ak in existing_applied:
-                    prev_entry = existing_applied[ak]
-                    if isinstance(prev_entry, dict) and isinstance(av, dict):
-                        updated = {**prev_entry, **av}
-                        if "previous" in prev_entry:
-                            updated["previous"] = prev_entry["previous"]
-                        existing_applied[ak] = updated
-                else:
-                    existing_applied[ak] = dict(av) if isinstance(av, dict) else av
-            merged["applied"] = existing_applied
-        elif key in ("prepare_entered", "prepare_completed") and merged.get(key) is True:
-            continue
-        elif value is None and key in merged and merged[key] is not None:
-            continue
-        else:
-            merged[key] = value
-    return merged
-
-
-def _check_stage_bindings(request, stage_result):
-    """校验阶段返回若携带操作绑定字段，必须与当前已发出请求完全一致。"""
-    if not isinstance(stage_result, dict):
-        return True
-    for key in ("plan_id", "attempt_id", "operation_id", "payload_sha256"):
-        if key in stage_result and stage_result[key] != request[key]:
-            return False
-    return True
-
-
-class _IdentityTracker:
-    """跨阶段不可逆追踪目标与产物身份，任何失配或跨阶段分歧均永久保留。"""
-
-    def __init__(self, expected_target_id):
-        self.expected_target_id = expected_target_id
-        self.target_id = None
-        self.artifact_sha256 = None
-        self.artifact_components = None
-        self.issues = []
-
-    def _add_issue(self, issue):
-        if issue not in self.issues:
-            self.issues.append(issue)
-
-    def observe(self, payload):
-        if not isinstance(payload, dict):
-            return
-        if "actual_target_id" in payload and payload["actual_target_id"] is not None:
-            val = payload["actual_target_id"]
-            if val != self.expected_target_id:
-                self._add_issue("target_identity_mismatch")
-            if self.target_id is None:
-                self.target_id = val
-            elif self.target_id != val:
-                self._add_issue("cross_stage_target_identity_mismatch")
-                if self.target_id == self.expected_target_id:
-                    self.target_id = val
-
-        sha = _first_not_none(payload.get("actual_artifact_sha256"), payload.get("artifact_sha256"))
-        if sha is not None:
-            if self.artifact_sha256 is None:
-                self.artifact_sha256 = sha
-            elif self.artifact_sha256 != sha:
-                self._add_issue("cross_stage_artifact_sha256_mismatch")
-
-        if "actual_artifact_components" in payload and payload["actual_artifact_components"] is not None:
-            comps = payload["actual_artifact_components"]
-            if self.artifact_components is None:
-                self.artifact_components = comps
-            elif self.artifact_components != comps:
-                self._add_issue("cross_stage_artifact_components_mismatch")
-
-
-def _has_side_effects(preset_state, *, entered_run_case=False, preset_failed=False):
-    """判断本次尝试是否已产生需要显式清理确认的副作用。"""
-    if entered_run_case or preset_failed:
-        return True
-    if isinstance(preset_state, dict):
-        if preset_state.get("prepare_entered"):
-            return True
-        applied = preset_state.get("applied")
-        if isinstance(applied, dict) and bool(applied):
-            return True
-    return False
-
-
-def _normalize_cleanup(raw_cleanup, *, side_effects, preset_failed=False):
-    """规范化清理阶段回执，禁止在已产生副作用或还原检查失败时放行 verified。"""
-    if not isinstance(raw_cleanup, dict) or not raw_cleanup:
-        return {
-            "cleanup_state": "held_unknown" if (side_effects or preset_failed) else "not_needed",
-            "checks": [],
-            "evidence": {},
-        }
-    cleanup = dict(raw_cleanup)
-    state = cleanup.get("cleanup_state")
-    if state is None:
-        state = "held_unknown" if (side_effects or preset_failed) else "not_needed"
-    elif preset_failed and state == "not_needed":
-        state = "held_unknown"
-    checks = cleanup.get("checks") or []
-    if state == "verified" and any(
-        isinstance(c, dict) and c.get("status") in ("mismatch", "fail")
-        for c in checks
-    ):
-        state = "held_unknown"
-    cleanup["cleanup_state"] = state
-    return cleanup
-
-
-def _stage_timeouts(adapter, slot):
-    """合并适配器默认与计划格声明的可选分阶段超时配置。"""
-    merged = {}
-    adapter_defaults = getattr(adapter, "stage_timeouts", None)
-    if isinstance(adapter_defaults, dict):
-        merged.update(adapter_defaults)
-    slot_timeouts = slot.get("stage_timeouts") if isinstance(slot, dict) else None
-    if isinstance(slot_timeouts, dict):
-        merged.update(slot_timeouts)
-    return merged
-
-
-def _merge_measurement_checks(*stage_groups):
-    """合并测量阶段检查行；跨阶段出现同键碰撞时补充阶段标识与窗口避免吞掉漂移。"""
-    key_stages = {}
-    for rows, stage_window in stage_groups:
-        for row in rows or ():
-            if not isinstance(row, dict):
-                continue
-            kr = (row.get("key"), row.get("role"), row.get("window"), row.get("metric_id"))
-            key_stages.setdefault(kr, set()).add(stage_window)
-    colliding = {kr for kr, stages in key_stages.items() if len(stages) > 1}
-
-    merged = []
-    seen = set()
-    for rows, stage_window in stage_groups:
-        for row in rows or ():
-            if not isinstance(row, dict):
-                merged.append(row)
-                continue
-            item = dict(row)
-            kr = (item.get("key"), item.get("role"), item.get("window"), item.get("metric_id"))
-            if kr in colliding:
-                if item.get("window") is None:
-                    item["window"] = stage_window
-                if item.get("stage") is None:
-                    item["stage"] = stage_window
-            key = (item.get("key"), item.get("role"), item.get("window"), item.get("stage"), item.get("metric_id"))
-            if key not in seen:
-                seen.add(key)
-                merged.append(item)
-    return merged
-
-
-def _check_replay_signature(row):
-    """构造 restore 检查行内容签名，用于幂等重放去重。"""
-    refs = row.get("evidence_refs")
-    refs_key = tuple(refs) if isinstance(refs, list) else None
+def _invoke(fn, timeout, *args):
+    """隔离可变参数和返回值。后端异常与账本错误分开处理。"""
     try:
-        val_key = json.dumps(row.get("value"), sort_keys=True, ensure_ascii=False)
-    except (TypeError, ValueError):
-        val_key = repr(row.get("value"))
-    return (row.get("key"), row.get("role"), val_key, row.get("status"), refs_key)
-
-
-def _merge_restore_checks(existing_checks, restore_rows):
-    """追加清理还原阶段检查行，幂等去重后赋予 restore 窗口并避免覆盖已有测量检查。"""
-    merged = [dict(row) for row in existing_checks or ()]
-    seen = {(row.get("key"), row.get("role"), row.get("window"), row.get("stage"), row.get("metric_id")) for row in merged}
-    existing_restore_sigs = {
-        _check_replay_signature(row)
-        for row in merged
-        if isinstance(row.get("window"), str) and row["window"].startswith("restore")
-    }
-    for row in restore_rows or ():
-        item = dict(row)
-        sig = _check_replay_signature(item)
-        if sig in existing_restore_sigs:
-            continue
-        w = item.get("window")
-        if not w:
-            item["window"] = "restore"
-        elif not isinstance(w, str) or not w.startswith("restore"):
-            item["window"] = f"restore.{w}"
-        key = (item.get("key"), item.get("role"), item.get("window"), item.get("stage"), item.get("metric_id"))
-        if key in seen:
-            base_window = item["window"]
-            if not base_window.startswith("restore"):
-                base_window = "restore"
-            suffix = 1
-            while True:
-                candidate = f"{base_window}.recovery" if suffix == 1 else f"{base_window}.recovery.{suffix}"
-                ck = (item.get("key"), item.get("role"), candidate, item.get("stage"), item.get("metric_id"))
-                if ck not in seen:
-                    item["window"] = candidate
-                    key = ck
-                    break
-                suffix += 1
-        seen.add(key)
-        existing_restore_sigs.add(sig)
-        merged.append(item)
-    return merged
-
-
-def _evidence_digest(payload):
-    """计算 bytes 或可读本地文件 Path 的 SHA-256 摘要，无法读取时返回 None。"""
-    if isinstance(payload, bytes):
-        return digest(payload)
-    if isinstance(payload, Path) and payload.is_file():
-        hasher = hashlib.sha256()
-        with payload.open("rb") as fh:
-            while True:
-                chunk = fh.read(65536)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-        return hasher.hexdigest()
-    return None
-
-
-def _evidence_path_collides(candidate, existing_keys):
-    """检查候选逻辑证据键是否与已有键存在同名或文件/目录前缀碰撞。"""
-    if candidate in existing_keys:
-        return True
-    prefix = candidate + "/"
-    return any(k.startswith(prefix) or candidate.startswith(k + "/") for k in existing_keys)
-
-
-def _merge_stage_evidence(stage_entries, *, initial=None, initial_digests=None):
-    """按阶段顺序合并证据字典；同名异文不覆盖，自动重命名为 <stage>/<key> 并返回重写映射。"""
-    merged = dict(initial) if initial else {}
-    digests = dict(initial_digests) if initial_digests else {}
-    if initial and not initial_digests:
-        for k, v in merged.items():
-            digests[k] = _evidence_digest(v)
-    rename_maps = {}
-    for stage_name, mapping in stage_entries:
-        renames = {}
-        if isinstance(mapping, dict):
-            for name, payload in mapping.items():
-                if not isinstance(payload, (bytes, Path)):
-                    continue
-                sha = _evidence_digest(payload)
-                if name not in merged:
-                    if _evidence_path_collides(name, merged):
-                        candidate = f"{stage_name}/{name}"
-                        suffix = 2
-                        while _evidence_path_collides(candidate, merged):
-                            candidate = f"{stage_name}_{suffix}/{name}"
-                            suffix += 1
-                        merged[candidate] = payload
-                        digests[candidate] = sha
-                        renames[name] = candidate
-                    else:
-                        merged[name] = payload
-                        digests[name] = sha
-                elif sha is not None and digests.get(name) == sha:
-                    continue
-                else:
-                    candidate = f"{stage_name}/{name}"
-                    suffix = 2
-                    while _evidence_path_collides(candidate, merged):
-                        candidate = f"{stage_name}_{suffix}/{name}"
-                        suffix += 1
-                    merged[candidate] = payload
-                    digests[candidate] = sha
-                    renames[name] = candidate
-        rename_maps[stage_name] = renames
-    return merged, digests, rename_maps
-
-
-def _rewrite_evidence_refs(rows, renames):
-    """按证据重命名映射重写单阶段 checks/metrics 的 evidence_refs。"""
-    if not rows:
-        return []
-    if not renames:
-        return [dict(row) if isinstance(row, dict) else row for row in rows]
-    rewritten = []
-    for row in rows:
-        if not isinstance(row, dict):
-            rewritten.append(row)
-            continue
-        item = dict(row)
-        if isinstance(item.get("evidence_refs"), list):
-            item["evidence_refs"] = [renames.get(ref, ref) for ref in item["evidence_refs"]]
-        rewritten.append(item)
-    return rewritten
-
-
-def _attempt_base(attempt, operation):
-    """构造证据与观测共用的尝试归属字段字典。"""
-    base = {key: attempt[key] for key in ("plan_id", "slot_id", "block_id", "variant_id",
-                                          "case_id", "case_version", "attempt_id")}
-    base["instance_id"] = attempt.get("instance_id", attempt["case_id"])
-    base["operation_id"] = operation["operation_id"]
-    return base
-
-
-def _stage_path_evidence(run_dir, attempt, operation, raw_map):
-    """在清理阶段执行前将本地 Path 证据复制到尝试 raw 目录，避免临时目录被清理后丢失。"""
-    path_items = {}
-    all_keys = set(raw_map)
-    for key, value in raw_map.items():
-        if not isinstance(value, Path) or not value.is_file():
-            continue
-        if not receipts.is_valid_evidence_key(key):
-            continue
-        if any("/".join(key.split("/")[:i]) in all_keys for i in range(1, len(key.split("/")))):
-            continue
-        prefix = key + "/"
-        if any(other.startswith(prefix) for other in all_keys):
-            continue
-        path_items[key] = value
-    if not path_items:
-        return raw_map
-    base = _attempt_base(attempt, operation)
-    staged_files = evidence.publish_raw(run_dir, base, path_items)
-    updated = dict(raw_map)
-    for key, entry in staged_files.items():
-        updated[key] = run_dir / entry["path"]
-    return updated
-
-
-def _merge_evidence(*maps):
-    """合并多个逻辑证据字典，支持 bytes 与本地文件 Path。"""
-    merged = {}
-    for mapping in maps:
-        if isinstance(mapping, dict):
-            for name, payload in mapping.items():
-                if isinstance(payload, (bytes, Path)):
-                    merged[name] = payload
-    return merged
-
-
-def _execute_staged(db, run_dir, attempt, operation, adapter, budget, request, before, timeouts, *, keep_claims=False):
-    """按五阶段契约执行一次全新尝试（probe 已完成），并在 finally 中强制执行清理与预设还原。"""
-    slot = request["slot"]
-    preset_state = None
-    preset_checks = []
-    preset_evidence = {}
-    run_result = None
-    collected = {}
-    entered_preset = False
-    entered_run_case = False
-    preset_failed = False
-    checkpointed = False
-    contract_error = False
-
-    identity = _IdentityTracker(slot["target_id"])
-    identity.observe(before)
-
-    if identity.target_id != slot["target_id"]:
-        built = {
-            "operation_id": request["operation_id"],
-            "completed": False,
-            "observation_end": "prerequisite",
-            "start_state": "not_started",
-            "target_state": "not_started",
-            "target_exit": None,
-            "cleanup_state": "not_needed",
-            "reason_code": "target_identity_mismatch",
-            "actual_target_id": identity.target_id,
-            "actual_artifact_sha256": identity.artifact_sha256,
-            "checks": [],
-            "metrics": [],
-            "evidence": {"preflight.json": encoded({"before": before, "reason": "target_identity_mismatch"})},
-        }
-        if identity.artifact_components is not None:
-            built["actual_artifact_components"] = identity.artifact_components
-        if identity.issues:
-            built["identity_issues"] = list(identity.issues)
-        _validate_and_record(db, run_dir, attempt, operation, request, built, budget, keep_claims=keep_claims)
-        return
-
-    def _checkpoint(patch):
-        nonlocal preset_state, checkpointed
-        if not isinstance(patch, dict):
-            return
-        with pause_stage_timeout():
-            preset_state = _merge_preset_state(preset_state, patch)
-            attempts.save_preset_state(db, attempt, operation, preset_state)
-            checkpointed = True
-
-    set_cp = getattr(adapter, "set_checkpoint", None)
-    if callable(set_cp):
-        set_cp(_checkpoint)
-
-    cleanup = None
-    measurement_evidence = {}
-    measurement_digests = {}
-    measurement_renames = {}
-    staged_conflict = None
-    stage_os_error = None
-    try:
-        entered_preset = True
-        try:
-            preset = call_with_timeout(timeouts.get("preset_s"), adapter.apply_preset, request, before)
-            if not isinstance(preset, dict):
-                raise TypeError("apply_preset must return a dict")
-        except sqlite3.Error:
-            raise
-        except Exception:
-            preset_failed = True
-            run_result = {
-                "completed": False,
-                "observation_end": "prerequisite",
-                "start_state": "not_started",
-                "target_state": "not_started",
-                "target_exit": None,
-                "reason_code": "apply_preset_error",
-            }
-        else:
-            if not _check_stage_bindings(request, preset):
-                contract_error = True
-            elif "ready" in preset and type(preset["ready"]) is not bool:
-                contract_error = True
-            final_preset = _merge_preset_state(preset_state, preset)
-            if not checkpointed or preset_state != final_preset:
-                with pause_stage_timeout():
-                    preset_state = final_preset
-                    attempts.save_preset_state(db, attempt, operation, preset_state)
-            else:
-                preset_state = final_preset
-            preset_checks = list(preset.get("checks", []))
-            preset_evidence = dict(preset.get("evidence", {}))
-            identity.observe(preset)
-
-            if contract_error:
-                pass
-            elif not preset.get("ready", True):
-                run_result = {
-                    "completed": False,
-                    "observation_end": "prerequisite",
-                    "start_state": "not_started",
-                    "target_state": "not_started",
-                    "target_exit": None,
-                    "reason_code": _first_not_none(preset.get("reason_code"), "preflight_mismatch"),
-                }
-            else:
-                entered_run_case = True
-                try:
-                    raw_run = adapter.run_case(request, preset_state)
-                    if not isinstance(raw_run, dict):
-                        raise TypeError("run_case must return a dict")
-                    if not _check_stage_bindings(request, raw_run):
-                        contract_error = True
-                    elif "completed" in raw_run and type(raw_run["completed"]) is not bool:
-                        contract_error = True
-                    run_result = raw_run
-                except sqlite3.Error:
-                    raise
-                except Exception:
-                    run_result = {
-                        "completed": False,
-                        "observation_end": "interrupted",
-                        "start_state": "unknown",
-                        "target_state": "unknown",
-                        "target_exit": None,
-                        "reason_code": "run_case_error",
-                    }
-                identity.observe(run_result)
-                if not contract_error:
-                    try:
-                        raw_collected = call_with_timeout(
-                            timeouts.get("collect_s"),
-                            adapter.collect, request, run_result, preset_state,
-                        )
-                        if raw_collected is not None and not isinstance(raw_collected, dict):
-                            raise TypeError("collect must return a dict")
-                        collected = raw_collected or {}
-                        if not _check_stage_bindings(request, collected):
-                            contract_error = True
-                    except sqlite3.Error:
-                        raise
-                    except Exception:
-                        collected = {"metrics": [], "checks": [], "evidence": {}}
-                        run_result = {
-                            **run_result,
-                            "completed": False,
-                            "observation_end": "interrupted",
-                            "reason_code": "collect_error",
-                        }
-                    identity.observe(collected)
-    finally:
-        try:
-            if callable(set_cp):
-                set_cp(None)
-        except Exception:
-            pass
-        measurement_evidence, measurement_digests, measurement_renames = _merge_stage_evidence([
-            ("preflight", preset_evidence),
-            ("run_case", (run_result or {}).get("evidence")),
-            ("collect", collected.get("evidence")),
-        ])
-        if not contract_error:
-            try:
-                measurement_evidence = _stage_path_evidence(run_dir, attempt, operation, measurement_evidence)
-            except evidence.EvidenceConflict as conflict:
-                staged_conflict = conflict
-            except OSError as exc:
-                stage_os_error = exc
-        if entered_preset:
-            side_effects = _has_side_effects(
-                preset_state, entered_run_case=entered_run_case, preset_failed=preset_failed,
-            )
-            try:
-                raw_cleanup = call_with_timeout(
-                    timeouts.get("cleanup_s"),
-                    adapter.cleanup_and_restore, request, preset_state, run_result,
-                )
-            except Exception:
-                raw_cleanup = None
-            if isinstance(raw_cleanup, dict) and not _check_stage_bindings(request, raw_cleanup):
-                contract_error = True
-            cleanup = _normalize_cleanup(raw_cleanup, side_effects=side_effects, preset_failed=preset_failed)
-
-    if stage_os_error is not None:
-        raise stage_os_error
-    if staged_conflict is not None:
-        base = _attempt_base(attempt, operation)
-        event_ids = {key: base[key] for key in ("slot_id", "attempt_id", "operation_id")}
-        with store.transaction(db):
-            if _index_evidence(db, base["attempt_id"], staged_conflict.key, staged_conflict.entry):
-                store.append_event(db, base["plan_id"], "evidence_conflict",
-                                   **event_ids, evidence_refs=[staged_conflict.entry["path"]])
-            attempts.hold(db, attempt, operation, "raw_evidence_conflict")
-        return
-    if contract_error:
-        with store.transaction(db):
-            attempts.hold(db, attempt, operation, "invalid_or_conflicting_receipt")
-        return
-
-    cleanup = cleanup or {"cleanup_state": "not_needed", "checks": [], "evidence": {}}
-    raw, _, cleanup_renames = _merge_stage_evidence(
-        [("cleanup", cleanup.get("evidence"))],
-        initial=measurement_evidence,
-        initial_digests=measurement_digests,
-    )
-    measurement_evidence_keys = [
-        key for key in measurement_evidence
-        if key != "lifecycle.json" and not key.startswith("cleanup/") and not key.startswith("recovery/")
-    ]
-    checks = _merge_measurement_checks(
-        (_rewrite_evidence_refs(preset_checks, measurement_renames.get("preflight")), "preflight"),
-        (_rewrite_evidence_refs((run_result or {}).get("checks"), measurement_renames.get("run_case")), "runtime"),
-        (_rewrite_evidence_refs(collected.get("checks"), measurement_renames.get("collect")), "collect"),
-    )
-    checks = _merge_restore_checks(
-        checks,
-        _rewrite_evidence_refs(cleanup.get("checks"), cleanup_renames.get("cleanup")),
-    )
-    if not raw:
-        raw = {"lifecycle.json": encoded({"preset_state": preset_state, "run_result": run_result,
-                                          "cleanup_state": cleanup.get("cleanup_state")})}
-    if "metrics" in collected:
-        metrics = _rewrite_evidence_refs(collected.get("metrics"), measurement_renames.get("collect"))
-    else:
-        metrics = _rewrite_evidence_refs((run_result or {}).get("metrics"), measurement_renames.get("run_case"))
-    for metric in metrics:
-        if isinstance(metric, dict) and "evidence_refs" not in metric:
-            metric["evidence_refs"] = list(measurement_evidence_keys)
-    built = {
-        "operation_id": request["operation_id"],
-        "completed": (run_result or {}).get("completed", False),
-        "observation_end": (run_result or {}).get("observation_end", "interrupted"),
-        "start_state": (run_result or {}).get("start_state", "unknown"),
-        "target_state": (run_result or {}).get("target_state", "unknown"),
-        "target_exit": (run_result or {}).get("target_exit"),
-        "cleanup_state": cleanup["cleanup_state"],
-        "actual_target_id": identity.target_id,
-        "actual_artifact_sha256": identity.artifact_sha256,
-        "checks": checks,
-        "metrics": metrics,
-        "evidence": raw,
-    }
-    if (run_result or {}).get("reason_code") is not None:
-        built["reason_code"] = run_result["reason_code"]
-    if identity.artifact_components is not None:
-        built["actual_artifact_components"] = identity.artifact_components
-    if identity.issues:
-        built["identity_issues"] = list(identity.issues)
-    for unit_key in ("host_boot_id", "guest_instance_id"):
-        value = _first_not_none(
-            collected.get(unit_key),
-            (run_result or {}).get(unit_key),
-            (preset_state or {}).get(unit_key),
-            before.get(unit_key) if isinstance(before, dict) else None,
-        )
-        if value is not None:
-            built[unit_key] = value
-    _validate_and_record(db, run_dir, attempt, operation, request, built, budget, keep_claims=keep_claims)
-
-
-def _recover_staged(db, run_dir, attempt, operation, adapter, budget, request, *, keep_claims=False):
-    """在 Slot 边界恢复中断的五阶段尝试：清理残留、还原预设、不计分并推进后续调度。"""
-    preset_state = operation.get("preset_state")
-    timeouts = _stage_timeouts(adapter, request["slot"])
-    try:
-        raw_cleanup = call_with_timeout(
-            timeouts.get("cleanup_s"),
-            adapter.cleanup_and_restore, request, preset_state, None,
-        )
-        if raw_cleanup is not None and not isinstance(raw_cleanup, dict):
-            raise TypeError("cleanup_and_restore must return a dict")
+        return deepcopy(call_with_timeout(timeout, fn, *deepcopy(args)))
     except sqlite3.Error:
         raise
+    except TimeoutError:
+        return _TIMEOUT
     except Exception:
-        with store.transaction(db):
-            attempts.hold(db, attempt, operation, "cleanup_error")
-        return
+        return _FAILED
 
-    if isinstance(raw_cleanup, dict) and not _check_stage_bindings(request, raw_cleanup):
-        with store.transaction(db):
-            attempts.hold(db, attempt, operation, "invalid_or_conflicting_receipt")
-        return
 
+_FAILED = object()
+_TIMEOUT = object()
+
+
+class _Delivery:
+    """一次已发出操作。只有经过核验的阶段结果才进入最终回执。"""
+
+    def __init__(self, adapter, request, before, timeouts, db, attempt, operation):
+        self.adapter = adapter
+        self.request = request
+        self.before = before
+        self.timeouts = timeouts
+        self.checkpoint = stages.Checkpoint(db, attempt, operation, self._observe)
+        self.identity = stages.Identity(request["slot"]["target_id"])
+        self.evidence = StageEvidence()
+        self.preset = {}
+        self.result = {}
+        self.collected = {}
+        self.preset_failed = False
+
+    def _observe(self, payload, *, measurement=False):
+        stages.check_bindings(self.request, payload)
+        self.identity.observe(payload, measurement=measurement)
+
+    def measure(self):
+        preset = _invoke(self.adapter.apply_preset, self.timeouts.get("preset_s"), self.request, self.before)
+        if preset is _FAILED or preset is _TIMEOUT:
+            self.preset_failed = True
+            self.result = _failure("apply_preset_error")
+            return
+        self.preset = preset
+        self.checkpoint(preset)
+        if self.checkpoint.rejected:
+            raise ValueError("invalid checkpoint binding")
+        if "target_identity_mismatch" in self.identity.issues:
+            self.result = _failure("target_identity_mismatch")
+            return
+        if not preset.get("ready", True):
+            self.result = _failure(preset.get("reason_code") or "preflight_mismatch")
+            return
+
+        supervised = getattr(self.adapter, "manages_case_timeout", False) is True
+        timeout = None if supervised else self.request["timeout_s"]
+        result = _invoke(self.adapter.run_case, timeout, self.request, self.checkpoint.state)
+        if result is _TIMEOUT:
+            result = {**_failure("timeout", started=True), "observation_end": "deadline"}
+        elif result is _FAILED:
+            result = _failure("run_case_error", started=True)
+        self._observe(result, measurement=True)
+        self.result = result
+        collected = _invoke(self.adapter.collect, self.timeouts.get("collect_s"),
+                            self.request, result, self.checkpoint.state)
+        if collected is _FAILED or collected is _TIMEOUT:
+            self.result = {**result, "completed": False, "observation_end": "interrupted",
+                           "reason_code": "collect_error"}
+            self.collected = {"metrics": []}
+        elif collected is not None:
+            self._observe(collected, measurement=True)
+            self.collected = collected
+
+    def deliver(self, db, run_dir, base):
+        self._observe(self.before)
+        if self.identity.values.get("actual_target_id") != self.identity.expected:
+            return {**_failure("target_identity_mismatch"), **self.identity.fields(),
+                    "cleanup_state": "not_needed", "metrics": [], "checks": [],
+                    "evidence": {"preflight.json": encoded({"reason": "target_identity_mismatch"})}}
+
+        bind = getattr(self.adapter, "set_checkpoint", None)
+        try:
+            if callable(bind):
+                try:
+                    bind(self.checkpoint)
+                except Exception as exc:
+                    raise ValueError("cannot bind checkpoint") from exc
+            self.measure()
+            if self.checkpoint.rejected:
+                raise ValueError("invalid checkpoint binding")
+            self.evidence.capture(db, run_dir, base, self.preset, self.result, self.collected)
+        finally:
+            self.checkpoint.active = False
+            try:
+                if callable(bind):
+                    bind(None)
+            except Exception:
+                # 已失效的回调不能继续写入，解绑异常不改变外部资源的清理责任。
+                pass
+            finally:
+                cleanup = stages.cleanup(self.adapter, self.request, self.checkpoint.state, self.result,
+                                         self.timeouts, preset_failed=self.preset_failed)
+        self.identity.observe(cleanup)
+        checks, metrics = self.evidence.observations(
+            self.preset, self.result, self.collected, cleanup, self.checkpoint.operation)
+        raw = self.evidence.raw or {"lifecycle.json": encoded({"cleanup_state": cleanup["cleanup_state"]})}
+        built = {
+            **self.identity.fields(), "operation_id": self.request["operation_id"],
+            "completed": self.result.get("completed", False),
+            "observation_end": self.result.get("observation_end", "interrupted"),
+            "start_state": self.result.get("start_state", "unknown"),
+            "target_state": self.result.get("target_state", "unknown"),
+            "target_exit": self.result.get("target_exit"),
+            "cleanup_state": cleanup["cleanup_state"],
+            "checks": checks, "metrics": metrics, "evidence": raw,
+        }
+        if self.result.get("reason_code") is not None:
+            built["reason_code"] = self.result["reason_code"]
+        for key in ("host_boot_id", "guest_instance_id"):
+            value = first(built.get(key), self.preset.get(key), self.before.get(key))
+            if value is not None:
+                built[key] = value
+        return built
+
+
+def _recover_evidence(db, run_dir, base):
+    files, missing = recover_files(db, run_dir, base)
+    if not files and not missing:
+        return
+    aid = base["attempt_id"]
+    with store.transaction(db):
+        for key, entry in files.items():
+            _index_evidence(db, aid, key, entry)
+        store.append_event(db, base["plan_id"], "evidence_recovered", attempt_id=aid,
+                           slot_id=base["slot_id"], operation_id=base["operation_id"],
+                           evidence_refs=[f["path"] for f in files.values()], missing=missing)
+        db.execute("DELETE FROM pending_evidence WHERE attempt=?", (aid,))
+
+
+def _recover_staged(db, run_dir, attempt, operation, adapter, budget, request):
+    """恢复只运行清理。已入账的观测保持不变，未入账的尝试只保留证据。"""
+    preset_state = operation.get("preset_state")
     previous = operation.get("receipt")
-    cleanup = _normalize_cleanup(
-        raw_cleanup,
-        side_effects=True,
-        preset_failed=bool(previous and previous.get("reason_code") == "apply_preset_error"),
-    )
+    try:
+        cleanup = stages.cleanup(adapter, request, preset_state, None, stage_timeouts(adapter, request["slot"]),
+                                 preset_failed=bool(previous and previous.get("reason_code") == "apply_preset_error"))
+    finally:
+        _recover_evidence(db, run_dir, attempt_base(attempt, operation))
+    identity = stages.Identity(request["slot"]["target_id"])
+    identity.observe(previous or preset_state or {})
+    prior_issues = set(identity.issues)
+    identity.observe(cleanup)
+    if set(identity.issues) - prior_issues:
+        raise ValueError("conflicting recovery identity")
+    known = {row["id"]: json.loads(row["data"])["sha256"] for row in db.execute(
+        "SELECT id,data FROM observations WHERE attempt=? AND kind='evidence'", (attempt["attempt_id"],))}
+    staged = StageEvidence(known)
+    restored = staged.restore(operation, cleanup)
+    raw = staged.raw
     if previous:
-        # Measurements were already captured; recovery only completes pending cleanup.
-        prev_evidence = previous.get("evidence") or {}
-        prev_checks = list(previous.get("checks", []))
-        combined_checks = _merge_restore_checks(prev_checks, cleanup.get("checks"))
-        raw = _merge_evidence(cleanup.get("evidence"))
-        cleanup_state = cleanup["cleanup_state"]
         built = {
             **previous,
             "operation_id": request["operation_id"],
-            "cleanup_state": cleanup_state,
-            "checks": combined_checks,
+            "cleanup_state": cleanup["cleanup_state"],
+            "checks": restore_checks(previous["checks"], restored),
             "evidence": raw,
         }
-        # Preserve already published evidence hashes and identity_issues alongside new cleanup files.
-        try:
-            data, new_raw = receipts.validate(
-                request, built, previous_evidence_keys=set(prev_evidence),
-            )
-            if "identity_issues" in previous and "identity_issues" not in data:
-                data["identity_issues"] = list(previous["identity_issues"])
-            _record(
-                db, run_dir, attempt, operation, data, new_raw, budget,
-                preserve_previous_evidence=True, keep_claims=keep_claims,
-            )
-        except (TypeError, KeyError, ValueError, OverflowError):
-            with store.transaction(db):
-                attempts.hold(db, attempt, operation, "invalid_or_conflicting_receipt")
+        data, files = receipts.validate(request, built, previous_evidence_keys=set(previous["evidence"]))
+        _record(db, run_dir, attempt, operation, data, files, budget, preserve_previous_evidence=True)
         return
 
     target_state = cleanup.get("target_state", "unknown")
     target_exit = cleanup.get("target_exit") if target_state == "exited" else None
-    raw = _merge_evidence(cleanup.get("evidence"))
     if not raw:
         fallback = encoded({
             "reason": "controller_interrupted",
@@ -707,7 +206,7 @@ def _recover_staged(db, run_dir, attempt, operation, adapter, budget, request, *
             "preset_applied": sorted((preset_state or {}).get("applied", {}).keys()),
         })
         raw = {f"recovery/{digest(fallback)[:12]}.json": fallback}
-    reason_code = _first_not_none(cleanup.get("reason_code"), "controller_interrupted")
+    reason_code = first(cleanup.get("reason_code"), "controller_interrupted")
     built = {
         "operation_id": request["operation_id"],
         "completed": False,
@@ -717,42 +216,29 @@ def _recover_staged(db, run_dir, attempt, operation, adapter, budget, request, *
         "target_exit": target_exit,
         "cleanup_state": cleanup["cleanup_state"],
         "reason_code": reason_code,
-        "actual_target_id": _first_not_none(
-            cleanup.get("actual_target_id"),
-            (preset_state or {}).get("actual_target_id"),
-        ),
-        "actual_artifact_sha256": _first_not_none(
-            cleanup.get("actual_artifact_sha256"),
-            (preset_state or {}).get("actual_artifact_sha256"),
-        ),
-        "checks": _merge_restore_checks([], cleanup.get("checks")),
+        **identity.fields(),
+        "checks": restore_checks([], restored),
         "metrics": [],
         "evidence": raw,
     }
-    actual_components = _first_not_none(
-        cleanup.get("actual_artifact_components"),
-        (preset_state or {}).get("actual_artifact_components"),
-    )
-    if actual_components is not None:
-        built["actual_artifact_components"] = actual_components
     for unit_key in ("host_boot_id", "guest_instance_id"):
-        value = _first_not_none(cleanup.get(unit_key), (preset_state or {}).get(unit_key))
+        value = first(cleanup.get(unit_key), (preset_state or {}).get(unit_key))
         if value is not None:
             built[unit_key] = value
-    _validate_and_record(db, run_dir, attempt, operation, request, built, budget, keep_claims=keep_claims)
+    _validate_and_record(db, run_dir, attempt, operation, request, built, budget)
 
 
-def _validate_and_record(db, run_dir, attempt, operation, request, receipt, budget, *, keep_claims=False):
+def _validate_and_record(db, run_dir, attempt, operation, request, receipt, budget):
     """校验回执并将证据与状态原子入账；回执非法时保留资源待查。"""
     try:
         data, raw = receipts.validate(request, receipt)
-        _record(db, run_dir, attempt, operation, data, raw, budget, keep_claims=keep_claims)
+        _record(db, run_dir, attempt, operation, data, raw, budget)
     except (TypeError, KeyError, ValueError, OverflowError):
         with store.transaction(db):
             attempts.hold(db, attempt, operation, "invalid_or_conflicting_receipt")
 
 
-def exchange(db, run_dir, attempt, operation, adapter, budget, *, keep_claims=False):
+def exchange(db, run_dir, attempt, operation, adapter, budget):
     """根据适配器类型与操作状态执行首次交付或恢复对账，并处理回执。
 
     五阶段适配器在首次交付前先运行只读 probe（失败时保持 prepared/waiting 不耗预算），
@@ -785,15 +271,15 @@ def exchange(db, run_dir, attempt, operation, adapter, budget, *, keep_claims=Fa
                 attempts.hold(db, attempt, operation, "protocol_mismatch")
             return
     # Isolate the durable intent from mutation by adapter code.
-    request = json.loads(store.json_text(operation["payload"]))
+    request = deepcopy(operation["payload"])
     request["payload_sha256"] = operation["payload_sha256"]
 
     if current_protocol == "staged":
         if issuing:
             slot = request["slot"]
-            timeouts = _stage_timeouts(adapter, slot)
+            timeouts = stage_timeouts(adapter, slot)
             try:
-                before = call_with_timeout(timeouts.get("probe_s"), adapter.probe, slot)
+                before = deepcopy(call_with_timeout(timeouts.get("probe_s"), adapter.probe, deepcopy(slot)))
             except sqlite3.Error:
                 raise
             except Exception:
@@ -802,22 +288,25 @@ def exchange(db, run_dir, attempt, operation, adapter, budget, *, keep_claims=Fa
                 return
             operation["adapter_protocol"] = "staged"
             attempts.issue(db, attempt, operation)
-            _execute_staged(
-                db, run_dir, attempt, operation, adapter, budget, request, before, timeouts,
-                keep_claims=keep_claims,
-            )
-        else:
-            _recover_staged(
-                db, run_dir, attempt, operation, adapter, budget, request,
-                keep_claims=keep_claims,
-            )
+        try:
+            if issuing:
+                delivery = _Delivery(adapter, request, before, timeouts, db, attempt, operation)
+                built = delivery.deliver(db, run_dir, attempt_base(attempt, operation))
+                _validate_and_record(db, run_dir, attempt, operation, request, built, budget)
+            else:
+                _recover_staged(db, run_dir, attempt, operation, adapter, budget, request)
+        except evidence.EvidenceConflict as conflict:
+            _hold_conflict(db, attempt, operation, conflict)
+        except (TypeError, KeyError, ValueError, OverflowError, AttributeError):
+            with store.transaction(db):
+                attempts.hold(db, attempt, operation, "invalid_or_conflicting_receipt")
         return
 
     if issuing:
         operation["adapter_protocol"] = "legacy"
         attempts.issue(db, attempt, operation)
     try:
-        receipt = adapter.apply(request) if issuing else adapter.inspect(request)
+        receipt = adapter.apply(deepcopy(request)) if issuing else adapter.inspect(deepcopy(request))
     except Exception:
         # Transport exceptions may contain local URLs or credentials.
         with store.transaction(db):
@@ -827,10 +316,20 @@ def exchange(db, run_dir, attempt, operation, adapter, budget, *, keep_claims=Fa
         with store.transaction(db):
             attempts.hold(db, attempt, operation, "no_receipt")
         return
-    _validate_and_record(db, run_dir, attempt, operation, request, receipt, budget, keep_claims=keep_claims)
+    _validate_and_record(db, run_dir, attempt, operation, request, receipt, budget)
 
 
-def _record(db, run_dir, attempt, operation, data, raw, budget, *, preserve_previous_evidence=False, keep_claims=False):
+def _hold_conflict(db, attempt, operation, conflict):
+    base = attempt_base(attempt, operation)
+    with store.transaction(db):
+        if _index_evidence(db, base["attempt_id"], conflict.key, conflict.entry):
+            store.append_event(db, base["plan_id"], "evidence_conflict",
+                               slot_id=base["slot_id"], attempt_id=base["attempt_id"],
+                               operation_id=base["operation_id"], evidence_refs=[conflict.entry["path"]])
+        attempts.hold(db, attempt, operation, "raw_evidence_conflict")
+
+
+def _record(db, run_dir, attempt, operation, data, raw, budget, *, preserve_previous_evidence=False):
     """发布校验过的原始文件，并将回执与观测关联到本次尝试。
 
     相同回执可重放。补充回执须保留已有字段的原值及原有证据散列，允许更新清理状态、
@@ -850,20 +349,13 @@ def _record(db, run_dir, attempt, operation, data, raw, budget, *, preserve_prev
         ValueError: 补充回执与已保存字段或证据散列矛盾。
         OSError: 原始文件无法持久化。
     """
-    base = {key: attempt[key] for key in ("plan_id", "slot_id", "block_id", "variant_id",
-                                          "case_id", "case_version", "attempt_id")}
-    base["instance_id"] = attempt.get("instance_id", attempt["case_id"])
-    base["operation_id"] = operation["operation_id"]
+    base = attempt_base(attempt, operation)
     event_ids = {key: base[key] for key in ("slot_id", "attempt_id", "operation_id")}
     pid, aid = base["plan_id"], base["attempt_id"]
     try:
         files = evidence.publish_raw(run_dir, base, raw)
     except evidence.EvidenceConflict as conflict:
-        with store.transaction(db):
-            if _index_evidence(db, aid, conflict.key, conflict.entry):
-                store.append_event(db, pid, "evidence_conflict",
-                                   **event_ids, evidence_refs=[conflict.entry["path"]])
-            attempts.hold(db, attempt, operation, "raw_evidence_conflict")
+        _hold_conflict(db, attempt, operation, conflict)
         return
 
     # Cleanup may advance on reconnect, while original measurements and raw files
@@ -894,6 +386,10 @@ def _record(db, run_dir, attempt, operation, data, raw, budget, *, preserve_prev
             raise ValueError("conflicting receipt")
 
     with store.transaction(db):
+        for name, sha in db.execute("SELECT name,sha FROM pending_evidence WHERE attempt=?", (aid,)):
+            if evidence_hashes.get(name) != sha:
+                raise ValueError("staged file changed before receipt")
+        db.execute("DELETE FROM pending_evidence WHERE attempt=?", (aid,))
         seq = store.append_event(db, pid, "receipt", **event_ids,
                                  evidence_refs=[entry["path"] for entry in files.values()])
         for key, entry in files.items():
@@ -906,7 +402,7 @@ def _record(db, run_dir, attempt, operation, data, raw, budget, *, preserve_prev
             if extra_checks:
                 all_paths = _known_evidence_paths(db, aid, files)
                 _index_extra_checks(db, extra_checks, prev_len, base, all_paths, files, seq)
-        attempts.finish(db, attempt, operation, receipt, budget, keep_claims=keep_claims)
+        attempts.finish(db, attempt, operation, receipt, budget)
 
 
 def _known_evidence_paths(db, aid, files):

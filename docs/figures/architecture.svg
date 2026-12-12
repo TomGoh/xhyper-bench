@@ -26,7 +26,7 @@
     <rect class="data card" x="676" y="68" width="256" height="80"/><text class="name" x="804" y="101">冻结计划</text><text class="detail" x="804" y="129">计划格、配置来源、扩展摘要</text>
     <rect class="data card" x="28" y="213" width="256" height="88"/><text class="name" x="156" y="248">账本与证据目录</text><text class="detail" x="156" y="277">状态、资源占用、原始字节</text>
     <rect class="step card" x="356" y="213" width="248" height="88"/><text class="name" x="480" y="248">engine</text><text class="detail" x="480" y="277">调度、登记、恢复与核验</text>
-    <rect class="step card" x="676" y="213" width="256" height="88"/><text class="name" x="804" y="248">适配器与接收端</text><text class="detail" x="804" y="277">apply 执行，inspect 查回执</text>
+    <rect class="step card" x="676" y="213" width="256" height="88"/><text class="name" x="804" y="248">适配器与接收端</text><text class="detail" x="804" y="277">五阶段执行、取证与还原</text>
     <rect class="step card" x="28" y="366" width="256" height="80"/><text class="name" x="156" y="399">export</text><text class="detail" x="156" y="427">核对文件，发布快照</text>
     <rect class="data card" x="356" y="366" width="248" height="80"/><text class="name" x="480" y="399">可复制的导出目录</text><text class="detail" x="480" y="427">计划、数据表、证据与摘要</text>
     <rect class="step card" x="676" y="366" width="256" height="80"/><text class="name" x="804" y="399">reporting</text><text class="detail" x="804" y="427">判断可比性，计算覆盖率与差值</text>

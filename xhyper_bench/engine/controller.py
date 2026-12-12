@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from uuid import UUID
 
-from ..adapters import OperationAdapter
 from ..files import encoded
 from . import scheduler, store
 

@@ -23,16 +23,13 @@ def child_command(mode, directory):
     return [sys.executable, "-m", "xhyper_bench.local", mode, str(directory)]
 
 
-def child_environment():
-    # The worker runs in a private working directory, including for source checkouts.
-    """复制进程环境，将当前安装或检出的包根目录置于子进程 PYTHONPATH 的首位。
-
-    Returns:
-        新的环境字典，供切换到独立工作目录的子进程使用。
-    """
-    env = os.environ.copy()
+def child_environment(extra_keys=()):
+    """仅传递运行时基础环境和后端明确选择的变量。插件预设的修改由监督进程另行传递。"""
+    keys = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", *extra_keys)
+    env = {key: os.environ[key] for key in keys if key in os.environ}
     root = str(Path(xhyper_bench.__file__).resolve().parent.parent)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (root, env.get("PYTHONPATH"))))
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 

@@ -32,11 +32,13 @@ def _write_snapshot(snapshot, raw_root, staging):
         OSError: 无法复制证据或写入暂存文件。
     """
     plan = snapshot["plan"]
+    if snapshot.get("plan_id", plan["plan_id"]) != plan["plan_id"]:
+        raise ValueError("snapshot belongs to another plan")
     plan_bytes = encoded(plan)
     local_plan = snapshot_path(raw_root, PLAN_FILE)
     if local_plan.exists():
         plan_bytes = local_plan.read_bytes()
-        if parse_object(plan_bytes) != plan:
+        if encoded(parse_object(plan_bytes)) != encoded(plan):
             raise ValueError("stored plan differs from the ledger")
     (staging / PLAN_FILE).write_bytes(plan_bytes)
     plan_digest = digest(plan_bytes)

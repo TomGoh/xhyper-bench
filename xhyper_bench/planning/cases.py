@@ -9,11 +9,15 @@ from .scenario import INDEPENDENT_UNITS
 from .schema import validate_suite_cases
 from .validation import checked_value, descriptor_digest, fail, lookup, positive_integer, string_list
 
-STAGE_TIMEOUT_KEYS = ('probe_s', 'preset_s', 'collect_s', 'cleanup_s')
+OBSERVATION_KINDS = frozenset(('point', 'interval', 'right_censored', 'competing_event', 'unknown'))
+STAGE_TIMEOUT_KEYS = (
+    'queue_s', 'open_session_s', 'probe_s', 'preset_s', 'boot_s',
+    'collect_s', 'stop_s', 'cleanup_s', 'close_session_s',
+)
 
 
 def _stage_timeouts(sources, path):
-    """合并并校验可选的分阶段超时配置（probe_s / preset_s / collect_s / cleanup_s）。"""
+    """合并并校验可选的分阶段超时配置，单位为正整数秒。"""
     merged = {}
     for raw in sources:
         if raw is None:
@@ -85,6 +89,17 @@ def _metrics(specs, scenario_roles, path):
             fail(f'{metric_path}.window', 'expected named window')
         if 'independent_unit' in desc and desc['independent_unit'] not in INDEPENDENT_UNITS:
             fail(f'{metric_path}.independent_unit', f'expected one of {INDEPENDENT_UNITS!r}')
+        for field in ('required_conditions', 'required_components', 'allowed_observation_kinds'):
+            if field in desc:
+                items = string_list(desc[field], f'{metric_path}.{field}')
+                if any(not item.strip() for item in items):
+                    fail(f'{metric_path}.{field}', 'expected nonblank names')
+                if field == 'allowed_observation_kinds' and (not items or set(items) - OBSERVATION_KINDS):
+                    fail(f'{metric_path}.{field}', 'expected one or more supported observation kinds')
+        if 'start_event' in desc or 'end_event' in desc:
+            for field in ('start_event', 'end_event'):
+                if not isinstance(desc.get(field), str) or not desc[field].strip():
+                    fail(f'{metric_path}.{field}', 'start_event and end_event must be named together')
     return copy.deepcopy(specs)
 
 

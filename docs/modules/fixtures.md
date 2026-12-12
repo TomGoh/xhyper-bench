@@ -12,13 +12,13 @@ uv run --locked python -W error -m unittest discover -s tests
 
 | 钩子 | 从哪里取值 | 如何观察结果 |
 | --- | --- | --- |
-| `probe` | 读取当前进程的 `XHYPER_FIXTURE_MODE`、`XHYPER_FIXTURE_TUNING` 与主机名，计算常量 `PAYLOAD` 原始字节的 SHA-256。 | `inspect` 或执行前检查可看到目标 ID、产物身份和环境事实。 |
-| `prepare` | 在控制端 `apply_preset` 内读取冻结计划格中 host 角色的 `host.mode` 设置，写入进程环境变量并返回前值字典。 | 适配器先写 WAL（`prepare_entered=True, prepare_completed=False`），再把环境变量前值与新值仅存于本机 `0o600` 的 `private_env.json`，供后续回读与工作子进程隔离透传。 |
+| `probe` | 读取主机名及 `XHYPER_FIXTURE_MODE`、`XHYPER_FIXTURE_TUNING` 中约定的枚举值，其他值记为未知。计算常量 `PAYLOAD` 的 SHA-256。 | `inspect` 或执行前检查可看到目标 ID、产物身份和环境事实。 |
+| `prepare` | 在控制端 `apply_preset` 内读取冻结计划格中 host 角色的 `host.mode` 设置，写入进程环境变量并将该设置登记为环境变量。 | 适配器自动保存私有环境记录。写入外部设备的插件应改用[逐项写前登记](local.md#外部设置的写前登记)。 |
 | `calibrate` | 在临时目录（`TemporaryDirectory`）写入并读回 `smoke.bin`，随即清理临时目录。 | 在正式测量前记录 `host.io_smoke` 的布尔值和状态。 |
 | `exercise` | 在独立进程组的工作子进程中计算固定字节串长度（按参数 `repeat` 乘以次数，默认 21 字节）。 | 每格获得 `payload.bytes = 21 B` 点观测和一行标准输出，A/A 配对的差值为零。 |
-| `restore` | 接收 `slot` 与 `applied` 字典，在 `cleanup_and_restore` 阶段核验并确认预设还原状态。 | 返回 `cleanup_state` 与可选 `restore` 窗口检查行；环境变量已由适配器按本机私有记录自动还原。 |
+| `restore` | 核对 `applied` 中只含由适配器自动恢复的环境设置。 | 遇到未识别的设备设置时保留资源。环境检查由适配器独立记录。 |
 
-示例中发生的文件读写属于校准，正式指标测量的是常量字节数。拓展到实际平台时，插件须按自己的产物、目标与工作负载定义这些钩子。产物 SHA-256 与插件入口文件 SHA-256 各有用途：插件声明 `EXTENSION_NAME` 与 `EXTENSION_VERSION` 后，默认情况下入口字节的小幅改动或注释编辑会写入 `extension_drift` 审计事件而不阻塞 `resume`，仅在主版本号不兼容、名称变更、移除版本或显式传入 `--strict-plugins` 时拒绝加载。用修改后的插件开始一份新实验时，应重新运行 `plan`。[冻结文件设计](planning.md) · [扩展开发指南](../extensions.md)
+文件读写用于校准，正式测量的是常量字节数。改用其他插件后，应重新生成计划。[插件清单与升级](core.md#重载与漂移) · [扩展开发指南](../extensions.md)
 
 ## `tests.test_planning`
 
@@ -32,6 +32,14 @@ uv run --locked python -W error -m unittest discover -s tests
 
 崩溃测试在独立子进程中精确停在四个位置，分别是操作已准备、已记为发出、接收端已记下开始、原始字节已发布。父进程取得同步信号后读取快照、检查锁与资源占用，再强制终止控制端，使用同一状态目录恢复。接收端把实际开始的操作 ID 写入文件，可由控制端之外的证据判断执行次数。位于已发出但尚无开始记录的路径保持 `held_unknown`，其余注入位置在恢复后只产生一条实际开始记录。[执行引擎](../../xhyper_bench/engine/controller.py) · [崩溃测试](../../tests/test_engine.py)
 
+## `tests.test_recovery`
+
+[组合故障测试](../../tests/test_recovery.py) 在同一状态目录交替运行原计划和竞争计划，验证关闭会话与单次清理的先后顺序都不会导致提前放锁。另用独立进程在清理中硬退出，检查恢复后原始文件可以导出，且不会补造成绩。检查点、检查行和指标行分别注入错误身份，核实后端无法通过后续正确字段消除冲突。
+
+## `tests.test_extensions` 与 `tests.test_export`
+
+[插件测试](../../tests/test_extensions.py) 核对默认依赖范围、显式清单和工作进程加载时机。[快照测试](../../tests/test_export.py) 使用真实账本创建快照，分别改变操作归属、冻结字段、摘要、数值和证据引用。即使重新计算局部摘要，内部关联不一致仍须被拒绝。
+
 ## `tests.test_reporting`
 
 报告测试直接构造快照的计划、计划格、尝试、指标和检查行，再将小型原始证据写入临时目录，记录其摘要。每个断言实际经过导出及离线报告入口。使用手工给定的延迟数值能独立验算统计结果，例如 A、B、C 的区组只为存在共同观测的变体求配对差值，单一目标多次记录仍算一个独立目标。[报告测试源码](../../tests/test_reporting.py)
@@ -42,4 +50,10 @@ uv run --locked python -W error -m unittest discover -s tests
 
 命令行测试每次建立独立临时目录、复制示例插件，再以真实 Python 子进程调用 `plan`、`inspect`、`run`、`resume`、`export` 和 `report`。测试根据退出码选择读取 JSON 或诊断文本。完整流程核对四格的观测均可比、`inspect` 后未产生状态目录，以及移除插件后仍能读取导出。将原始标准输出改写后，再次报告必须检出损坏。[命令行测试源码](../../tests/test_cli.py)
 
-测试通过追加临时钩子制造可观察的时序差异与崩溃边界。准备超过用例时限时，短用例仍能完成；正式用例超时则留下已开始、到期结束的记录；`prepare_timeout_s` 拦截慢准备并阻断中途篡改插件的工作子进程。崩溃恢复测试覆盖两类硬中断：控制端在第一格运行中途被强制终止后，`resume` 在 Slot 边界终止残留子进程组、还原外部预设文件，将该次受污染的尝试记为 `interrupted`（不计分）并继续完成其余三格；`prepare` 写入设备文件后直接 `os._exit(37)` 绕过 `finally` 时，`resume` 依据进入前 WAL 持久化记录调用 `restore` 还原文件，或在缺少 `restore` 时保持 `held_unknown` 而绝不误判为 `not_needed`。此外还验证了 `best_effort` 降级与同用例多参数 `instance_id` 及 `trend --format markdown`、延迟 `held_unknown` 恢复、第三方改写环境变量标 `partial`、`0o600` `private_env.json` 零敏感值泄漏、非空 `applied` 缺 `restore` 或 `restore` 检查行含 `fail` 拒绝返回 `verified`、`/proc` 权限受限时 `kill_recorded_worker` 返回 `held_unknown`，以及 `--inventory` 透传与外部第二扩展注册。这些用例覆盖从扩展入口到最终结果的公共接口。[CLI 分派](../../xhyper_bench/cli.py) · [本地适配器](../../xhyper_bench/local/adapter.py)
+测试通过临时钩子让准备和正式负载分别超期，并在注册后改写插件入口或指定依赖，验证工作进程会拒绝未核实的代码。测试还覆盖独立清单、参数实例、软约束降级、延迟恢复、趋势输出和环境变量隔离。测试会读取实际的账本与导出目录，核对合成的私密值没有进入公开结果。[命令行入口](../../xhyper_bench/cli.py)
+
+## `tests.test_local`
+
+[本地恢复测试](../../tests/test_local.py) 使用临时文件作为设备，分别在有、无写前记录时让准备进程硬退出。恢复器必须根据首个前值恢复，或继续保留占用。测试还检查目标变更、私有记录摘要不符、缺少回读和无效恢复确认。
+
+工作进程测试覆盖启动身份不可读、存在回执但缺少可信刻度、同会话后代另建进程组以及直接子进程停止超时。停止未确认时，另一个计划仍须等待原目标。[本地后端设计](local.md)

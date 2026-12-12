@@ -18,9 +18,9 @@ within_device_pair_confounded / within_machine_unpaired_order_confounded / unava
 from collections import Counter, defaultdict
 import hashlib
 import random
-from statistics import median
 
 from ..files import encoded
+from .numeric import difference, interquartile_range, median, percent, percentile, relative_change
 
 BOOTSTRAP_REPLICATES = 2000
 MIN_EXPLORATORY_BOOTSTRAP_UNITS = 3
@@ -49,19 +49,6 @@ def _summary(bounds, intervals):
     return {"kind": "point", "value": lower}
 
 
-def _percentile(ordered, q):
-    """在已排序列表中按线性插值计算分位数（q 在 [0, 1]）。"""
-    if not ordered:
-        return None
-    if len(ordered) == 1:
-        return ordered[0]
-    pos = q * (len(ordered) - 1)
-    lo = int(pos)
-    hi = min(lo + 1, len(ordered) - 1)
-    frac = pos - lo
-    return ordered[lo] + frac * (ordered[hi] - ordered[lo])
-
-
 def _spread_stats(unit_points, ratio_scale=True):
     """计算一组顶层独立单元点值的极差、四分位距与经验噪声地板。"""
     if not unit_points:
@@ -70,12 +57,10 @@ def _spread_stats(unit_points, ratio_scale=True):
     med = median(ordered)
     if len(ordered) < 2:
         return {"min": ordered[0], "max": ordered[-1], "iqr": None, "noise_floor": None}
-    q25 = _percentile(ordered, 0.25)
-    q75 = _percentile(ordered, 0.75)
-    iqr = q75 - q25
-    max_dev = max(abs(x - med) for x in ordered)
-    rel_iqr = (iqr / med) * 100 if ratio_scale and med > 0 else None
-    rel_max_dev = (max_dev / med) * 100 if ratio_scale and med > 0 else None
+    iqr = interquartile_range(ordered)
+    max_dev = max(abs(difference(x, med)) for x in ordered)
+    rel_iqr = percent(iqr, med) if ratio_scale and med > 0 else None
+    rel_max_dev = percent(max_dev, med) if ratio_scale and med > 0 else None
     return {
         "min": ordered[0],
         "max": ordered[-1],
@@ -104,11 +89,6 @@ def _sign_interval(values, alpha):
         return None
     ordered = sorted(values)
     return [ordered[k - 1], ordered[-k]]
-
-
-def _ratio(c, r, allowed):
-    """在允许报告相对量时计算相对参考的百分比变化。"""
-    return (c / r - 1) * 100 if allowed and r > 0 else None
 
 
 def _rng(seed_payload):
@@ -153,9 +133,9 @@ def _bootstrap_paired(unit_pair_cells, ratio_scale, seed_payload):
                 c_pts, r_pts = cells[0]
                 c_med = _resample_inner(c_pts, rng)
                 r_med = _resample_inner(r_pts, rng)
-                unit_diffs.append(c_med - r_med)
+                unit_diffs.append(difference(c_med, r_med))
                 if all_positive_ref:
-                    unit_rels.append((c_med / r_med - 1) * 100)
+                    unit_rels.append(relative_change(c_med, r_med, True))
             else:
                 cell_diffs = []
                 cell_rels = []
@@ -163,9 +143,9 @@ def _bootstrap_paired(unit_pair_cells, ratio_scale, seed_payload):
                     c_pts, r_pts = cells[rng.randrange(m)]
                     c_med = _resample_inner(c_pts, rng)
                     r_med = _resample_inner(r_pts, rng)
-                    cell_diffs.append(c_med - r_med)
+                    cell_diffs.append(difference(c_med, r_med))
                     if all_positive_ref:
-                        cell_rels.append((c_med / r_med - 1) * 100)
+                        cell_rels.append(relative_change(c_med, r_med, True))
                 unit_diffs.append(median(cell_diffs))
                 if all_positive_ref:
                     unit_rels.append(median(cell_rels))
@@ -173,11 +153,11 @@ def _bootstrap_paired(unit_pair_cells, ratio_scale, seed_payload):
         if all_positive_ref:
             rels.append(median(unit_rels))
     diffs.sort()
-    diff_ci = [_percentile(diffs, 0.025), _percentile(diffs, 0.975)]
+    diff_ci = [percentile(diffs, 0.025), percentile(diffs, 0.975)]
     rel_ci = None
     if all_positive_ref:
         rels.sort()
-        rel_ci = [_percentile(rels, 0.025), _percentile(rels, 0.975)]
+        rel_ci = [percentile(rels, 0.025), percentile(rels, 0.975)]
     return diff_ci, rel_ci
 
 
@@ -194,15 +174,15 @@ def _bootstrap_independent(cand_units, ref_units, ratio_scale, seed_payload):
     for _ in range(BOOTSTRAP_REPLICATES):
         c_med = median(_resample_nested_cells(cand_units[rng.randrange(nc)], rng) for _ in range(nc))
         r_med = median(_resample_nested_cells(ref_units[rng.randrange(nr)], rng) for _ in range(nr))
-        diffs.append(c_med - r_med)
+        diffs.append(difference(c_med, r_med))
         if all_positive_ref and r_med > 0:
-            rels.append((c_med / r_med - 1) * 100)
+            rels.append(relative_change(c_med, r_med, True))
     diffs.sort()
-    diff_ci = [_percentile(diffs, 0.025), _percentile(diffs, 0.975)]
+    diff_ci = [percentile(diffs, 0.025), percentile(diffs, 0.975)]
     rel_ci = None
     if all_positive_ref and len(rels) == BOOTSTRAP_REPLICATES:
         rels.sort()
-        rel_ci = [_percentile(rels, 0.025), _percentile(rels, 0.975)]
+        rel_ci = [percentile(rels, 0.025), percentile(rels, 0.975)]
     return diff_ci, rel_ci
 
 
@@ -210,7 +190,7 @@ def _has_paired_inner_variance(unit_pair_cells):
     """检查配对顶层单元内部是否存在多层观测或区组差值离散。"""
     for cells in unit_pair_cells:
         if len(cells) > 1:
-            cell_diffs = {median(c_pts) - median(r_pts) for c_pts, r_pts in cells}
+            cell_diffs = {difference(median(c_pts), median(r_pts)) for c_pts, r_pts in cells}
             if len(cell_diffs) > 1:
                 return True
         for c_pts, r_pts in cells:
@@ -287,8 +267,6 @@ def _resolve_paired_top_units(matched_keys, candidate_cells, reference_cells, un
     """
     if unit_kind == "target":
         return {key: ("target", key[1]) for key in matched_keys}
-    if unit_kind == "block":
-        return {key: ("block", key[1], key[0]) for key in matched_keys}
     if unit_kind not in ("host_boot", "guest_instance"):
         return {key: ("block", key[1], key[0]) for key in matched_keys}
 
@@ -344,6 +322,7 @@ def _paired(candidate_cells, reference_cells, ratio_scale, unit_kind):
     """先按共同区组和目标做差，再按声明的顶层独立单元汇总并计算区间与噪声地板。"""
     effects, percentages = defaultdict(list), defaultdict(list)
     pair_cells = defaultdict(list)
+    member_blocks = defaultdict(list)
     pairs, unpaired = [], []
     targets = set()
     has_interval = False
@@ -365,18 +344,25 @@ def _paired(candidate_cells, reference_cells, ratio_scale, unit_kind):
         (cl, cu), ci, c_points, _ = candidate_cells[key]
         (rl, ru), ri, r_points, _ = reference_cells[key]
         has_interval |= ci or ri
-        diff = (cl - ru, cu - rl)
+        diff = (difference(cl, ru), difference(cu, rl))
         top_unit = top_unit_map[key]
         effects[top_unit].append(diff)
+        member_blocks[top_unit].append(block)
         if not (ci or ri):
             pair_cells[top_unit].append((c_points, r_points))
             if rl <= 0:
                 has_nonpositive_ref = True
             elif ratio_scale:
-                percentages[top_unit].append((cl / rl - 1) * 100)
+                percentages[top_unit].append(relative_change(cl, rl, True))
         pairs.append({"block_id": block, "actual_target_id": target, "difference": _summary([diff], ci or ri)})
 
     ordered_units = sorted(effects)
+    members = []
+    for unit in ordered_units:
+        member = {"actual_target_id": unit[1], "block_ids": member_blocks[unit]}
+        if unit_kind in ("host_boot", "guest_instance"):
+            member[f"{unit_kind}_ids"] = list(unit[2])
+        members.append(member)
     units = [tuple(map(median, zip(*effects[u]))) for u in ordered_units]
     unit_point_diffs = [v[0] for v in units]
     allow_relative = ratio_scale and (not has_interval) and (not has_nonpositive_ref) and bool(units)
@@ -418,6 +404,7 @@ def _paired(candidate_cells, reference_cells, ratio_scale, unit_kind):
         "unpaired": unpaired,
         "independent_unit": unit_kind,
         "independent_units": len(units),
+        "unit_members": members,
         "distinct_targets": len(targets),
         "inference_scope": scope,
         "device_confounded": confounded,
@@ -509,14 +496,14 @@ def _independent(cand_by_unit, ref_by_unit, ratio_scale, unit_kind):
     result["device_confounded"] = confounded
     cl, cu = map(median, zip(*c_bounds.values()))
     rl, ru = map(median, zip(*r_bounds.values()))
-    result["difference"] = _summary([(cl - ru, cu - rl)], intervals)
+    result["difference"] = _summary([(difference(cl, ru), difference(cu, rl))], intervals)
     if not intervals:
-        result["relative_percent"] = _ratio(cl, rl, ratio_scale)
+        result["relative_percent"] = relative_change(cl, rl, ratio_scale)
         if result["relative_percent"] is not None:
             result["relative_units"] = {"candidate": len(c_bounds), "reference": len(r_bounds)}
         ci = _sign_interval([v[0] for v in c_bounds.values()], 0.025)
         ri = _sign_interval([v[0] for v in r_bounds.values()], 0.025)
-        sign_ci = [ci[0] - ri[1], ci[1] - ri[0]] if (ci and ri) else None
+        sign_ci = [difference(ci[0], ri[1]), difference(ci[1], ri[0])] if (ci and ri) else None
         result["sign_95pct_interval"] = sign_ci
         c_list = [c_inners[k] for k in sorted(c_inners)]
         r_list = [r_inners[k] for k in sorted(r_inners)]
@@ -586,8 +573,9 @@ def summarize_group(signature, rows, variants, pairing, reference):
             degraded_by_variant[vid][k][enc_v] = (v, (prev[1] + 1) if prev else 1)
         if not row["exclusions"]:
             cells_by_variant[vid][(row["block_id"], row["actual_target_id"])].append(row)
-            unit_id = row.get("replication_unit_id") or row["actual_target_id"]
-            units_by_variant[vid][unit_id].append(row)
+            # 使用原始字段分组，展示用的 replication_unit_id 可能包含分隔符。
+            unit = row[id_field] if id_field else row["block_id"] if unit_kind == "block" else None
+            units_by_variant[vid][row["actual_target_id"], unit].append(row)
 
     degraded_conditions = {
         k: [v for _, v in sorted(val_map.items(), key=lambda item: item[0])]

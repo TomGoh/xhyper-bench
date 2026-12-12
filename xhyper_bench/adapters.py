@@ -9,6 +9,7 @@ Slot 边界恢复阶段执行，确保旧进程被清理、被修改的平台预
 
 from collections.abc import Mapping
 from contextlib import contextmanager
+from copy import deepcopy
 import math
 import signal
 import threading
@@ -127,13 +128,21 @@ def call_with_timeout(timeout_s, fn, *args, **kwargs):
             signal.setitimer(signal.ITIMER_REAL, prev_interval, prev_interval)
 
 
+def stage_timeouts(adapter, slot):
+    """计划格声明覆盖后端默认预算。未声明的可选阶段沿用后端行为。"""
+    defaults = getattr(adapter, "stage_timeouts", None)
+    return {**(defaults or {}), **(slot.get("stage_timeouts") or {})}
+
+
 class StagedAdapter(Protocol):
     """声明面向真实平台与 QEMU 的五阶段生命周期适配器协议。
 
     除必需的五阶段方法外，适配器还可按需提供下列可选扩展钩子（向后兼容）：
     - ``set_checkpoint(fn)``：引擎注入增量持久化回调，在 ``apply_preset``/``run_case`` 期间随时落盘前值与远端上下文。
     - ``open_session(context)`` / ``close_session(context, handle)``：按 ``(block_id, variant_id)`` 复用启动或设备会话。
-    - ``stage_timeouts``：可选字典，提供 ``probe_s`` / ``preset_s`` / ``collect_s`` / ``cleanup_s`` 默认阶段超时。
+    - ``stage_timeouts``：可选字典，为排队、会话、探测、预设、启动、采集、停止和清理提供默认预算。
+    - ``wait_for_capacity(slot)``：只读等待可用容量。
+    - ``manages_case_timeout=True``：后端自行按 timeout_s 监督正式观察，否则引擎限时调用 run_case。
     """
 
     def probe(self, slot: dict) -> dict:
@@ -213,7 +222,9 @@ def inspect_targets(plan: dict, adapters: Mapping[str, object]) -> dict:
             encoded(artifact.get("components")),
         )
         if cache_key not in probe_cache:
-            probe_cache[cache_key] = adapter.probe(slot) if hasattr(adapter, "probe") else None
+            probe_cache[cache_key] = (call_with_timeout(
+                stage_timeouts(adapter, slot).get("probe_s"), adapter.probe, deepcopy(slot)
+            ) if hasattr(adapter, "probe") else None)
         observed = probe_cache[cache_key]
         slots.append({
             "slot_id": slot["slot_id"],

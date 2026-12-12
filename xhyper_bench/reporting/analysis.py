@@ -10,9 +10,12 @@ from pathlib import Path
 
 from ..export.reader import latest_snapshots
 from ..files import encoded
-from .coverage import summarize_coverage
+from .coverage import snapshot_status, summarize_coverage
 from .estimators import summarize_group
 from .observations import classify_observations
+
+
+ANALYSIS_RULES_VERSION = 3
 
 
 def matches_reference_binding(plan_id, variant_id, sha, reference):
@@ -22,6 +25,23 @@ def matches_reference_binding(plan_id, variant_id, sha, reference):
     if reference in (variant_id, f"{plan_id}/{variant_id}"):
         return True
     return bool(sha and len(reference) >= 7 and sha.lower().startswith(reference.lower()))
+
+
+def resolve_references(snapshots, reference):
+    """参考必须在每个计划中唯一。跨计划沿用同一参考时要求产物摘要相同。"""
+    references = []
+    for pid, (s, _) in sorted(snapshots.items()):
+        for name, binding in sorted(s["plan"]["variants"].items()):
+            sha = binding.get("artifact", {}).get("sha256")
+            if matches_reference_binding(pid, name, sha, reference):
+                references.append({"plan_id": pid, "variant_id": name,
+                                   "artifact_sha256": sha})
+    if reference and not references:
+        raise ValueError(f"unknown reference {reference}")
+    identities = {r["artifact_sha256"] for r in references}
+    same_plan_collision = len({r["plan_id"] for r in references}) != len(references)
+    ambiguous = (len(references) > 1 and (None in identities or len(identities) != 1)) or same_plan_collision
+    return references, ambiguous
 
 
 def extract_extension_drifts(snapshot):
@@ -62,7 +82,7 @@ def _plan_report(snapshot, path, reference):
         observations.append(observation)
     coverage, variant_coverage = summarize_coverage(snapshot, observations)
     return {
-        "plan_id": snapshot["plan_id"], "revision": snapshot["revision"], "state": snapshot.get("state"),
+        "plan_id": snapshot["plan_id"], **snapshot_status(snapshot),
         "snapshot": str(path), "plan_sha256": snapshot["plan_sha256"], "variants": plan["variants"],
         "pairing": plan["pairing"], "analysis_set": plan.get("analysis_set", "primary"),
         "condition_policy": plan["condition_policy"], "reference": reference,
@@ -79,7 +99,7 @@ def report(directories: list[Path], reference: str | None = None) -> dict:
 
     Args:
         directories: 至少一个快照目录。相同计划只分析其中最高的有效修订。
-        reference: 可选的变体名或 plan_id/variant_id。无参考时仍输出各变体的统计。
+        reference: 可选的变体名、plan_id/variant_id 或至少 7 位的产物摘要前缀。无参考时仍输出各变体的统计。
 
     Returns:
         正常结果含规则版本、分析口径、参考候选和逐计划报告。若同名参考命中
@@ -92,23 +112,13 @@ def report(directories: list[Path], reference: str | None = None) -> dict:
     if not directories:
         raise ValueError("report requires a snapshot directory")
     snapshots = latest_snapshots(directories)
-    references = []
-    for pid, (s, _) in sorted(snapshots.items()):
-        for name, binding in sorted(s["plan"]["variants"].items()):
-            sha = binding.get("artifact", {}).get("sha256")
-            if matches_reference_binding(pid, name, sha, reference):
-                references.append({"plan_id": pid, "variant_id": name,
-                                   "artifact_sha256": sha})
-    if reference and not references:
-        raise ValueError(f"unknown reference {reference}")
-    identities = {r["artifact_sha256"] for r in references}
-    same_plan_collision = len({r["plan_id"] for r in references}) != len(references)
-    if (len(references) > 1 and (None in identities or len(identities) != 1)) or same_plan_collision:
+    references, ambiguous = resolve_references(snapshots, reference)
+    if ambiguous:
         return {"status": "ambiguous_reference", "reference_candidates": references, "plans": []}
     chosen = {r["plan_id"]: r["variant_id"] for r in references}
     results = [_plan_report(snapshot, path, chosen.get(pid))
                for pid, (snapshot, path) in sorted(snapshots.items())]
-    return {"schema_version": 1, "analysis_rules_version": 2, "status": "ok",
+    return {"schema_version": 1, "analysis_rules_version": ANALYSIS_RULES_VERSION, "status": "ok",
             "scope": "within_plan",
             "independent_unit": "declared_per_plan_or_metric_default_target_for_legacy",
             "selection": "authorized_first_attempts_with_complete_eligible_metric",

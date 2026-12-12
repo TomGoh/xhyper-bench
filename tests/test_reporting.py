@@ -1390,7 +1390,7 @@ class ReportingTest(unittest.TestCase):
         self.assertIsNone(res["groups"][0]["variants"]["A"]["median"])
 
         # P0-6: lifecycle.json, /cleanup/, /recovery/ cannot satisfy metric_evidence.
-        for bad_rel in ("lifecycle.json", "cleanup/post.json", "recovery/reset.json", "sub/cleanup/x.json"):
+        for bad_rel in ("preflight.json", "preflight/facts", "lifecycle/start", "lifecycle.json", "cleanup/post.json", "recovery/reset.json", "sub/cleanup/x.json"):
             self.setUp()
             s2 = self.slot("A", "b0", "m1")
             att = self.attempt(s2, 55)
@@ -1690,3 +1690,206 @@ class ReportingTest(unittest.TestCase):
         comp_iv = self.result("ref")["groups"][0]["comparisons"]["cand"]
         self.assertIsNone(comp_iv["relative_bootstrap_95pct_interval"])
         self.assertEqual(comp_iv["relative_interval_reason"], "interval_observations_present")
+
+    def test_only_confirmed_cleanup_enters_estimates(self):
+        """完成率保留已达终点的首试。待清理读数只有在后续修订核实恢复后才进入统计。"""
+        for outcome in ("verified", "partial"):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.snap["state"] = "draining"
+                attempt = self.attempt(self.slot("A", "b0"), 7)
+                attempt.update(cleanup_state="held_unknown", state="held_unknown")
+                held = self.save("held")
+                interim = report([held])["plans"][0]
+                self.assertTrue(interim["provisional"])
+                self.assertEqual(interim["cleanup_pending_attempts"], 1)
+                self.assertIn("cleanup_pending", interim["observations"][0]["exclusions"])
+                self.assertEqual(interim["coverage"]["first_attempt"]["completed"], 1)
+                self.assertIsNone(interim["groups"][0]["variants"]["A"]["median"])
+                summary = trend([held])
+                point = summary["series"][0]["points"][0]
+                self.assertTrue(point["cleanup_pending"])
+                self.assertFalse(point["finalized"])
+                self.assertIsNone(point["median"])
+                self.assertIn("待清理", format_trend_markdown(summary))
+                self.snap.update(revision=2, state="closed")
+                attempt.update(cleanup_state=outcome, state="recorded")
+                final = self.save("final")
+                point, = trend([final, held])["series"][0]["points"]
+                self.assertTrue(point["finalized"])
+                self.assertFalse(point["cleanup_pending"])
+                self.assertEqual(point["revision"], 2)
+                self.assertEqual(point["median"], {"kind": "point", "value": 7} if outcome == "verified" else None)
+
+    def test_same_artifact_aliases_need_unambiguous_reference(self):
+        art = {"sha256": "d" * 64, "samples": [{"value": 2}]}
+        snapshot = self._make_trend_export("aliases", "p", {"a": art, "b": art})
+        for command in (report, trend):
+            self.assertEqual(command([snapshot], "ddddddd")["status"], "ambiguous_reference")
+            self.assertEqual(command([snapshot], "p/b")["status"], "ok")
+
+    def test_complete_without_metric_is_distinct_from_failure(self):
+        snapshot = self._make_multi_instance_export("empty", "p", None, [("boot", None, "completed", {})])
+        summary = trend([snapshot])
+        point, = summary["series"][0]["points"]
+        self.assertTrue(point["completed_without_metric"])
+        self.assertFalse(point["failed_before_metrics"])
+        self.assertEqual(point["first_attempt_completed"], 1)
+        self.assertIn("missing_metric", format_trend_markdown(summary))
+
+    def test_condition_groups_count_their_own_slots_and_break_across_unknown_failure(self):
+        """不同读回拆组时，每个分母只含本组的格，缺测归属不清时各组均不能跨过缺测求差。"""
+        exports = []
+        for i, samples in enumerate([[(10, "x"), (20, "y")], [(None, "unknown")], [(30, "x")]], 1):
+            self.raw = self.root / f"raw-{i}"
+            self.snap = {**self.snap, **{key: [] for key in TABLES}}
+            self.snap.update(state="closed", plan={**self.snap["plan"], "plan_id": f"p{i}", "slots": []})
+            self.snap["events"] = [dict(event_seq=1, kind="receipt", observed_at=f"2026-01-0{i}T00:00:00Z")]
+            for idx, (value, mode) in enumerate(samples):
+                self.attempt(self.slot("A", str(idx)), value, condition=mode, completed=value is not None)
+                self.snap["slots"][-1]["state"] = "exhausted" if value is None else "completed"
+            exports.append(self.save(f"condition-{i}"))
+        summary = trend(exports[::-1], reference="p1/A")
+        self.assertEqual(summary["plans"]["p1"]["first_attempt"]["denominator"], 2)
+        groups = {s["signature"]["actual_conditions"].get("worker.mode"): s["points"]
+                  for s in summary["series"]}
+        for key in ("x", "y"):
+            self.assertEqual(groups[key][0]["first_attempt_denominator"], 1)
+        self.assertTrue(groups[None][0]["failed_before_metrics"])
+        self.assertIsNone(groups["x"][-1]["delta_vs_previous"])
+        self.assertEqual(groups["x"][-1]["delta_vs_reference"], 20)
+
+    def test_even_sample_integer_aggregation_and_large_percentiles(self):
+        """偶数样本不能把完全相同的整数舍入到邻近值，四分位距应在精确减法后发布。"""
+        for number in (2**53 + 1, 10**400):
+            with self.subTest(number=number):
+                self.setUp()
+                self.snap["plan"]["independent_unit"] = "block"
+                for idx in range(2):
+                    self.attempt(self.slot("A", str(idx)), number)
+                    self.attempt(self.slot("B", str(idx)), number + idx * 2)
+                snapshot = self.save()
+                group = report([snapshot], "A")["plans"][0]["groups"][0]
+                self.assertEqual(group["comparisons"]["B"]["difference"]["value"], 1)
+                self.assertEqual(group["variants"]["B"]["iqr"], 1)
+                points = trend([snapshot])["series"][0]["points"]
+                self.assertEqual([p["median"]["value"] for p in points], [number, number + 1])
+                self.assertIsInstance(points[0]["median"]["value"], int)
+                self.assertIn(str(number), format_trend_markdown(trend([snapshot])))
+
+    def test_unrepresentable_fraction_never_silently_rounds_to_an_integer(self):
+        self.snap["plan"]["independent_unit"] = "block"
+        for idx in range(2):
+            self.attempt(self.slot("A", str(idx)), 2**60 + idx)
+        snapshot = self.save()
+        for command in (report, trend):
+            with self.assertRaisesRegex(ValueError, "precision"):
+                command([snapshot])
+
+    def test_structured_units_and_transitive_pair_membership(self):
+        """展示标识中的分隔符不会合并不同设备，传递共享的启动归为一簇。"""
+        self.snap["plan"]["independent_unit"] = "host_boot"
+        for index, (target, cand_boot, ref_boot) in enumerate([
+            ("m", "a::boot:b", "x"),
+            ("m::boot:a", "b", "x"),
+            ("m", "x", "y"),
+            ("m", "z", "y"),
+        ]):
+            self.attempt(self.slot("base", str(index), target), 10)["host_boot_id"] = ref_boot
+            self.attempt(self.slot("cand", str(index), target), 11)["host_boot_id"] = cand_boot
+        group = self.result("base")["groups"][0]
+        self.assertEqual(group["variants"]["cand"]["independent_units"], 4)
+        self.assertEqual(group["comparisons"]["cand"]["unit_members"], [
+            {"actual_target_id": "m", "block_ids": ["0", "2", "3"], "host_boot_ids": ["a::boot:b", "x", "y", "z"]},
+            {"actual_target_id": "m::boot:a", "block_ids": ["1"], "host_boot_ids": ["b", "x"]},
+        ])
+
+    def test_host_metric_survives_guest_missing_evidence(self):
+        """一次运行可证明 Host 已就绪。Guest 专属前提缺失时只影响依赖它们的指标。"""
+        slot = self.slot("A", "boot")
+        self.snap["plan"]["condition_policy"]["guest.ready"] = "record_only"
+        slot["artifact"]["components"] = {"host": "a" * 64, "guest": "b" * 64}
+        host = slot["metrics"]["latency"]
+        host.update(required_components=["host"], start_event="started", end_event="host_ready",
+                    allowed_observation_kinds=["point"])
+        slot["metrics"]["guest"] = dict(host, required_conditions=["guest.ready"],
+                                        required_components=["host", "guest"], end_event="guest_ready")
+        self.snap["plan"]["slots"][0] = copy.deepcopy(slot)
+        attempt = self.attempt(slot, 7, completed=False)
+        attempt["actual_artifact_components"] = {"host": "a" * 64}
+        host_row = self.snap["metrics"][0]
+        host_row.update(start_event="started", end_event="host_ready")
+        self.snap["metrics"].append(dict(host_row, metric_id="guest", value=8, end_event="guest_ready"))
+
+        snapshot = self.save()
+        plan, = report([snapshot])["plans"]
+        host_row_result, guest_row_result = plan["observations"]
+        self.assertEqual(host_row_result["exclusions"], [])
+        self.assertEqual(guest_row_result["eligibility"], "undetermined")
+        self.assertCountEqual(guest_row_result["exclusions"], ["guest.ready", "artifact_component:guest"])
+        points = {s["signature"]["metric_id"]: s for s in trend([snapshot])["series"]}
+        self.assertEqual(points["latency"]["points"][0]["median"]["value"], 7)
+        self.assertIsNone(points["guest"]["points"][0]["median"])
+        self.assertEqual(points["guest"]["signature"]["required_conditions"], ["guest.ready"])
+        self.assertEqual(points["latency"]["signature"]["required_components"], ["host"])
+        self.assertEqual(points["latency"]["signature"]["allowed_observation_kinds"], ["point"])
+        self.assertEqual(points["latency"]["signature"]["end_event"], "host_ready")
+
+        # 补齐 Guest 专属证据后，两个指标都继续受全局条件与总摘要约束。
+        attempt["actual_artifact_components"]["guest"] = "b" * 64
+        self.snap["checks"].append(dict(self.snap["checks"][0], key="guest.ready", value=True, metric_id="guest"))
+        rows = list(classify_observations(self.snap))
+        self.assertFalse(any(row["exclusions"] for _, row in rows))
+        self.assertEqual(rows[1][0]["actual_conditions"], {"worker.mode": "same", "guest.ready": True})
+        self.snap["checks"].pop(0)
+        attempt["actual_artifact_sha256"] = "c" * 64
+        for _, row in classify_observations(self.snap):
+            self.assertCountEqual(row["exclusions"], ["worker.mode", "artifact_identity"])
+
+    def test_declared_events_and_kinds_control_metric_eligibility(self):
+        slot = self.slot("A", "boot")
+        slot["metrics"]["latency"].update(start_event="begin", end_event="ready", allowed_observation_kinds=["point"])
+        self.attempt(slot, 1)
+        self.assertEqual(next(classify_observations(self.snap))[1]["eligibility"], "undetermined")
+        self.snap["metrics"][0].update(start_event="begin", end_event="exit", observation_kind="interval",
+                                       value=None, lower=0, upper=1)
+        _, row = next(classify_observations(self.snap))
+        self.assertEqual(row["eligibility"], "ineligible")
+        self.assertCountEqual(row["exclusions"], ["end_event", "observation_kind"])
+
+    def test_retry_cannot_supply_a_missing_first_attempt_metric(self):
+        slot = self.slot("A", "b0")
+        self.attempt(slot, None, completed=False)
+        self.attempt(slot, 1)
+        self.snap.update(state="closed")
+        snapshot = self.save()
+        self.assertEqual(report([snapshot])["plans"][0]["coverage"]["after_retries"]["completed"], 1)
+        point, = trend([snapshot])["series"][0]["points"]
+        self.assertTrue(point["failed_before_metrics"])
+        self.assertEqual(point["missing_metric_slots"], 1)
+        self.assertEqual(point["sample_blocks"], 0)
+
+    def test_provisional_revision_has_descriptive_values_only(self):
+        self.attempt(self.slot("A", "b0"), 11)
+        snapshots = []
+        for day, state in enumerate(("closed", "running", "closed"), 1):
+            pid = f"p{day}"
+            self.snap["plan"]["plan_id"] = pid
+            self.snap.update(state=state, revision=day)
+            self.snap["events"] = [dict(event_seq=1, kind="receipt", observed_at=f"2026-02-0{day}T00:00:00Z")]
+            snapshots.append(self.save(pid))
+        _, interim, final = trend(snapshots, "p1/A")["series"][0]["points"]
+        self.assertEqual(interim["median"]["value"], 11)
+        self.assertIsNone(interim["delta_vs_reference"])
+        self.assertIsNone(interim["delta_vs_previous"])
+        self.assertIsNone(final["delta_vs_previous"])
+        self.assertEqual(final["delta_vs_reference"], 0)
+
+    def test_overflowing_float_difference_is_an_analysis_error(self):
+        for variant, value in (("A", -1e308), ("B", 1e308)):
+            self.attempt(self.slot(variant, "one"), value)
+        self.snap["state"] = "closed"
+        snapshot = self.save()
+        for command in (report, trend):
+            with self.assertRaisesRegex(ValueError, "finite floating-point range"):
+                command([snapshot], "A")

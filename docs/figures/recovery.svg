@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="634" viewBox="0 0 960 634" role="img" aria-labelledby="title desc">
   <title id="title">已发出操作的中断与恢复时序</title>
-  <desc id="desc">控制端先提交 prepared 和 issued，再交付同一操作。若交付后控制端中断，恢复时只查询原回执。得到回执后先发布原始证据，再在事务内登记观察并按清理状态释放资源；无法确认时保留占用。</desc>
+  <desc id="desc">控制端登记资源和操作。发出后中断时按原操作清理、还原并核对证据。没有有效测量回执的尝试记作中断。清理和会话关闭均确认后释放资源。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#26746c"/></marker>
     <style>
@@ -22,15 +22,15 @@
   </g>
   <g class="msg" text-anchor="middle">
     <text x="308" y="150">登记操作 ID、预留资源，提交 prepared</text>
-    <text x="308" y="205">提交 issued，允许交付</text>
-    <text x="660" y="259">apply(operation)</text>
+    <text x="308" y="205">探测后提交 issued 和协议类型</text>
+    <text x="480" y="259">登记前值、应用预设、运行负载、采集证据</text>
     <text x="307" y="367">resume 读回未确认的操作</text>
-    <text x="660" y="417">inspect(原 operation)</text>
-    <text x="660" y="461">返回已有回执和证据</text>
-    <text x="307" y="511">先发布原始字节，再登记回执</text>
+    <text x="480" y="417">按原操作调用 cleanup_and_restore，跳过负载</text>
+    <text x="480" y="461">返回清理证明和恢复证据</text>
+    <text x="307" y="511">核验证据，登记 interrupted</text>
   </g>
   <rect x="38" y="294" width="884" height="40" rx="5" fill="#fff5dd" stroke="#cc9b46"/>
   <text class="note" x="480" y="320" text-anchor="middle">控制端在收到回执前中断。接收端可能已经执行，账本保留资源占用。</text>
   <rect x="38" y="572" width="884" height="43" rx="6" fill="#f2f5f7"/>
-  <text class="note" x="480" y="599" text-anchor="middle">清理已确认时释放资源。回执或清理仍未知时保留占用，后续 resume 再次核对。</text>
+  <text class="note" x="480" y="599" text-anchor="middle">尝试已记录且会话已关闭，才可释放资源。状态未知时保留占用，后续 resume 再次核对。</text>
 </svg>

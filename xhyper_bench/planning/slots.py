@@ -7,6 +7,17 @@ from .profiles import resolve_profiles
 from .validation import fail, lookup
 
 
+def _check_metric_bindings(case, conditions, artifact, path):
+    """指标引用须在每个变体上分别成立，避免执行后才发现计划缺项。"""
+    available = {'required_conditions': conditions, 'required_components': artifact.get('components', {})}
+    for name, metric in case.record['metrics'].items():
+        for field, names in available.items():
+            missing = sorted(set(metric.get(field, ())) - set(names))
+            if missing:
+                location = f"{path}.{case.record['case_id']}.metrics.{name}.{field}"
+                fail(location, f'unknown names {missing}')
+
+
 def bind_variants(author, inventory, scenario, cases, profiles):
     """把同一组有序用例分别放到各变体的目标环境中，生成区组复用的模板。
 
@@ -38,7 +49,11 @@ def bind_variants(author, inventory, scenario, cases, profiles):
         artifact = resolve_artifact(artifact_key, lookup(artifacts, artifact_key, f'{path}.artifact_set'))
         resolved[variant] = dict(target=target_key, target_id=stable_id, artifact_set=artifact_key, artifact=artifact)
         templates[variant] = []
+        conditions = set(scenario.condition_policy)
+        for profile in role_profiles.values():
+            conditions.update(profile.get('settings', {}))
         for case in cases:
+            _check_metric_bindings(case, conditions, artifact, path)
             required, missing = case_capabilities(case.descriptor, target, scenario.roles)
             resources = exclusive_resources(target_key, target, scenario.descriptor, case.descriptor, aliases)
             templates[variant].append(dict(**case.record, target_id=stable_id, variant_id=variant,

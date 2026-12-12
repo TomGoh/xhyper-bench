@@ -1,121 +1,149 @@
-"""对已解码的快照进行跨表一致性校验。
+"""在文件摘要校验之后核对快照的冻结字段、操作意图、观测与引用归属。"""
 
-模块在内存中索引计划格、尝试、操作、事件和证据。校验覆盖冻结计划中的格、
-重试父记录、观测唯一性，以及每条引用指向的记录与所属尝试。它由快照读取器
-在完成文件摘要和行数检查后调用。
-"""
-from ..files import encoded
-from ..measurements import is_sha256_hex, validate_clock_domain
+from ..files import digest, encoded
+from ..measurements import observation_key, valid_components, validate_slot_owner
 from .format import TABLES
 
 
+def _name(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _event_number(value):
+    return type(value) is int and value > 0
+
+
 def _index(rows, key):
-    """使用指定字段把记录列表索引为单值映射。
-
-    Args:
-        rows: 已解码的表记录序列。
-        key: 每行中可用于建立索引的主键字段。
-
-    Returns:
-        从主键值到原始行的字典，便于在其余表中解析引用。
-
-    Raises:
-        ValueError: 主键为 None 或重复。
-        KeyError: 行缺少主键字段。
-    """
+    """在构造字典之前检查主键类型，避免布尔值与整数混用或容器参与哈希。"""
     result = {}
+    valid = _event_number if key == "event_seq" else _name
+    if not isinstance(rows, list):
+        raise ValueError(f"expected a list of rows with {key}")
     for row in rows:
-        value = row[key]
-        if value is None or value in result:
-            raise ValueError(f"empty or duplicate {key}: {value}")
+        if not isinstance(row, dict):
+            raise ValueError(f"invalid row with {key}")
+        value = row.get(key)
+        if not valid(value) or value in result:
+            raise ValueError(f"invalid or duplicate {key}: {value}")
         result[value] = row
     return result
 
 
+def _frozen_slots(plan, slots):
+    """校验运行时计划格，仅允许状态和归属等运行时字段由账本补充。"""
+    if "slots" not in plan:
+        # 历史快照可能只保留运行时格表。
+        return {sid: {k: v for k, v in row.items() if k not in ("plan_id", "state", "reason")}
+                for sid, row in slots.items()}
+    planned = _index(plan["slots"], "slot_id")
+    if planned.keys() != slots.keys():
+        raise ValueError("exported slots do not cover the frozen plan")
+    for sid, frozen in planned.items():
+        runtime = slots[sid]
+        if any(k not in runtime or encoded(runtime[k]) != encoded(v) for k, v in frozen.items()):
+            raise ValueError(f"slot differs from frozen plan: {sid}")
+        if runtime.keys() - frozen.keys() - {"plan_id", "state", "reason"}:
+            raise ValueError(f"unexpected slot fields outside frozen plan: {sid}")
+    return planned
+
+
+def _validate_attempts(attempts, slots):
+    numbers = set()
+    for attempt in attempts.values():
+        sid, number = attempt.get("slot_id"), attempt.get("attempt_no")
+        if (not _name(sid) or sid not in slots or type(number) is not int or number < 1
+                or (sid, number) in numbers):
+            raise ValueError(f"invalid slot or attempt number: {sid}, {number}")
+        numbers.add((sid, number))
+        aid = attempt["attempt_id"]
+        if type(attempt.get("authorized")) is not bool or type(attempt.get("completed")) is not bool:
+            raise ValueError(f"invalid authorization or completion flag: {aid}")
+        for field in ("host_boot_id", "guest_instance_id"):
+            if attempt.get(field) is not None and not _name(attempt[field]):
+                raise ValueError(f"invalid {field} for {aid}")
+        components = attempt.get("actual_artifact_components")
+        if components is not None and not valid_components(components):
+            raise ValueError(f"invalid actual_artifact_components for {aid}")
+        parent = attempt.get("retry_of")
+        if number == 1:
+            if parent is not None:
+                raise ValueError(f"first attempt has a retry parent: {aid}")
+        elif not _name(parent) or parent not in attempts:
+            raise ValueError(f"invalid retry parent for {aid}")
+    # 先验证所有序号的类型，再比较父子记录，不依赖文件行序。
+    for attempt in attempts.values():
+        if attempt["attempt_no"] > 1:
+            previous = attempts[attempt["retry_of"]]
+            if previous["slot_id"] != attempt["slot_id"] or previous["attempt_no"] >= attempt["attempt_no"]:
+                raise ValueError(f"invalid retry parent for {attempt['attempt_id']}")
+
+
+def _validate_payload(operation, slot, plan_id):
+    """从操作内层载荷校验摘要与所有者，并与独立保存的冻结格逐字节核对。"""
+    oid = operation["operation_id"]
+    payload = operation.get("payload")
+    if not isinstance(payload, dict) or operation.get("payload_sha256") != digest(encoded(payload)):
+        raise ValueError(f"invalid payload_sha256 for operation {oid}")
+    if operation.get("plan_id") != plan_id or operation.get("slot_id") != slot["slot_id"]:
+        raise ValueError(f"operation owner mismatch: {oid}")
+    for field in ("plan_id", "operation_id", "attempt_id"):
+        if payload.get(field) != operation[field]:
+            raise ValueError(f"operation payload {field} mismatch: {oid}")
+    if encoded(payload.get("slot")) != encoded(slot):
+        raise ValueError(f"operation payload differs from frozen slot: {oid}")
+    if encoded(payload.get("timeout_s")) != encoded(slot.get("timeout_s")):
+        raise ValueError(f"operation payload timeout_s mismatch: {oid}")
+
+
+def _validate_refs(row, field, index, valid):
+    refs = row.get(field, [])
+    if not isinstance(refs, list):
+        raise ValueError(f"invalid {field}")
+    if any(not valid(ref) for ref in refs) or len(refs) != len(set(refs)):
+        raise ValueError(f"invalid or duplicate {field}")
+    if field == "operation_refs" and row.get("operation_id") is not None:
+        if not _name(row["operation_id"]):
+            raise ValueError("invalid operation_id")
+        refs = [*refs, row["operation_id"]]
+    aid = row.get("attempt_id")
+    for ref in refs:
+        check_attempt = aid is not None or field == "operation_refs"
+        if ref not in index or (check_attempt and index[ref].get("attempt_id") != aid):
+            raise ValueError(f"unresolved or misattributed {field}: {ref}")
+
+
 def validate_links(snap):
-    """核对计划成员、重试链以及事件、证据与操作的归属。
-
-    Args:
-        snap: 已通过文件层校验的快照字典，含计划与全部记录表。
-
-    Raises:
-        ValueError: 主键、观测键或格内尝试序号重复；冻结字段不一致；重试
-            引用同格以外或序号不更早的尝试；行所指的计划、格或引用归属不符。
-        KeyError: 行缺少用于连接或校验的必填字段。
-    """
-    slots = _index(snap["slots"], "slot_id")
+    """核对一次账本修订。格式或关联有误时抛出 ValueError。"""
+    plan = snap["plan"]
+    slots = _frozen_slots(plan, _index(snap["slots"], "slot_id"))
     attempts = _index(snap["attempts"], "attempt_id")
     operations = _index(snap["operations"], "operation_id")
     evidence = _index(snap["evidence"], "path")
     events = _index(snap["events"], "event_seq")
-    if "slots" in snap["plan"]:
-        planned = _index(snap["plan"]["slots"], "slot_id")
-        if planned.keys() != slots.keys():
-            raise ValueError("exported slots do not cover the frozen plan")
-        for sid, original in planned.items():
-            if any(encoded(slots[sid].get(k)) != encoded(v) for k, v in original.items()):
-                raise ValueError(f"slot differs from frozen plan: {sid}")
-    attempt_numbers = set()
-    for attempt in attempts.values():
-        key = (attempt["slot_id"], attempt["attempt_no"])
-        if (key[0] not in slots or type(key[1]) is not int or key[1] < 1
-                or key in attempt_numbers):
-            raise ValueError(f"invalid slot or attempt number {key}")
-        attempt_numbers.add(key)
-        if type(attempt.get("authorized")) is not bool or type(attempt.get("completed")) is not bool:
-            raise ValueError(f"invalid authorization or completion flag: {key}")
-        for unit_field in ("host_boot_id", "guest_instance_id"):
-            val = attempt.get(unit_field)
-            if val is not None and (not isinstance(val, str) or not val.strip()):
-                raise ValueError(f"invalid {unit_field} for {key}")
-        components = attempt.get("actual_artifact_components")
-        if components is not None and (
-            not isinstance(components, dict)
-            or any(not isinstance(k, str) or not k or not is_sha256_hex(v)
-                   for k, v in components.items())
-        ):
-            raise ValueError(f"invalid actual_artifact_components for {key}")
-        if key[1] == 1 and attempt.get("retry_of") is not None:
-            raise ValueError(f"first attempt has a retry parent: {key}")
-        previous = attempts.get(attempt.get("retry_of"))
-        if key[1] > 1 and (not previous or previous["slot_id"] != key[0]
-                            or previous["attempt_no"] >= key[1]):
-            raise ValueError(f"invalid retry parent for {key}")
-    measurements = set()
-    plan_id = snap["plan"].get("plan_id")
-    for row in snap["metrics"]:
-        validate_clock_domain(
-            row.get("clock_domain"),
-            plan_id=plan_id,
-            attempt_id=row.get("attempt_id"),
-            metric_id=row.get("metric_id"),
-        )
-        key = (row["attempt_id"], row["metric_id"], row["metric_version"],
-               row.get("window"), row.get("observation_index", 0))
-        if key in measurements:
-            raise ValueError(f"duplicate metric observation {key}")
-        measurements.add(key)
+    _validate_attempts(attempts, slots)
     for table in TABLES:
+        seen = set()
         for row in snap[table]:
             aid = row.get("attempt_id")
-            if row.get("plan_id", snap["plan"]["plan_id"]) != snap["plan"]["plan_id"]:
+            if row.get("plan_id", plan["plan_id"]) != plan["plan_id"]:
                 raise ValueError("row belongs to another plan")
-            if aid is not None and aid not in attempts:
+            if aid is not None and (not _name(aid) or aid not in attempts):
                 raise ValueError(f"unknown attempt {aid}")
             if table in ("checks", "metrics", "operations", "evidence") and aid is None:
                 raise ValueError(f"missing owner for {table} row")
-            if aid is not None and row.get("slot_id", attempts[aid]["slot_id"]) != attempts[aid]["slot_id"]:
-                raise ValueError(f"slot owner mismatch for {aid}")
-            for ref in row.get("event_refs", []):
-                if ref not in events or (aid and events[ref].get("attempt_id") != aid):
-                    raise ValueError(f"unresolved or misattributed event {ref}")
-            for ref in row.get("evidence_refs", []):
-                if ref not in evidence or (aid and evidence[ref]["attempt_id"] != aid):
-                    raise ValueError(f"unresolved or misattributed evidence {ref}")
-            operation_refs = list(row.get("operation_refs", []))
-            if row.get("operation_id") is not None:
-                operation_refs.append(row["operation_id"])
-            for ref in operation_refs:
-                op = operations.get(ref)
-                if op is None or op["attempt_id"] != aid:
-                    raise ValueError(f"unresolved or misattributed operation {ref}")
+            if aid is not None:
+                slot = slots[attempts[aid]["slot_id"]]
+                validate_slot_owner(row, slot)
+                if table == "operations":
+                    _validate_payload(row, slot, plan["plan_id"])
+            if table in ("checks", "metrics"):
+                try:
+                    key = aid, observation_key(table, row, historical=True)
+                except ValueError as exc:
+                    raise ValueError(f"{table} plan={plan['plan_id']} attempt={aid}: {exc}") from exc
+                if key in seen:
+                    raise ValueError(f"duplicate {table} observation {key}")
+                seen.add(key)
+            _validate_refs(row, "event_refs", events, _event_number)
+            _validate_refs(row, "evidence_refs", evidence, _name)
+            _validate_refs(row, "operation_refs", operations, _name)

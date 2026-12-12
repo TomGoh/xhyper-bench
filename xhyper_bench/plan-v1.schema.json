@@ -78,6 +78,11 @@
     "stage_timeouts": {
       "type": "object", "additionalProperties": false,
       "properties": {
+        "queue_s": {"type": "integer", "minimum": 1},
+        "open_session_s": {"type": "integer", "minimum": 1},
+        "close_session_s": {"type": "integer", "minimum": 1},
+        "boot_s": {"type": "integer", "minimum": 1},
+        "stop_s": {"type": "integer", "minimum": 1},
         "probe_s": {"type": "integer", "minimum": 1},
         "preset_s": {"type": "integer", "minimum": 1},
         "collect_s": {"type": "integer", "minimum": 1},

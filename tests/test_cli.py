@@ -452,6 +452,42 @@ class CliTests(unittest.TestCase):
         self.assertFalse(attempt_t["completed"])
         self.assertEqual(attempt_t["reason_code"], "worker_error")
 
+    def test_worker_rejects_dependency_change_after_registration(self):
+        """注册时锁定入口和依赖。准备阶段以后发生的漂移必须在工作进程内拦截。"""
+        helper = self.root / "helper.py"
+        helper.write_text("VERSION = 1")
+        started = self.root / "started"
+        self.add_hook(
+            "from pathlib import Path\n"
+            "EXTENSION_DEPENDENCIES = ['helper.py']\n"
+            "original_prepare = prepare\n"
+            "def prepare(slot):\n"
+            f"    Path({str(helper)!r}).write_text('VERSION = 2')\n"
+            "    return original_prepare(slot)\n"
+            "def exercise(op):\n"
+            f"    Path({str(started)!r}).touch()\n"
+            "    return dict(completed=True, metrics=[])\n"
+        )
+        self.plan()
+        self.assertEqual(self.call("run", self.frozen)["slots"], {"exhausted": 1})
+        self.assertFalse(started.exists())
+        attempt, = self.export()
+        self.assertEqual(attempt["reason_code"], "worker_error")
+
+    def test_fixture_does_not_publish_inherited_environment(self):
+        """冻结值之外的环境前值不能出现在只读检查、账本或导出中。"""
+        sentinel = "SYNTHETIC_INHERITED_VALUE"
+        with mock.patch.dict(os.environ, {"XHYPER_FIXTURE_MODE": sentinel}):
+            self.plan()
+            self.assertNotIn(sentinel, json.dumps(self.call("inspect", self.frozen)))
+            self.assertEqual(self.call("run", self.frozen)["slots"], {"completed": 1})
+        self.export()
+        for path in [self.state / "state.sqlite3", *self.out.rglob("*")]:
+            if path.is_file():
+                self.assertNotIn(sentinel.encode(), path.read_bytes(), str(path))
+        self.assertNotIn(sentinel, json.dumps(self.call("report", self.out)))
+        self.assertNotIn(sentinel, json.dumps(self.call("trend", self.out)))
+
     def test_cli_inventory_passthrough_closed_drift_idempotency_and_extension_guards(self):
         """验证 inspect/run/resume --inventory 透传、host_boot_id 透传、已关闭计划漂移幂等以及扩展名/版本拦截。"""
         seen_inv = self.root / "seen_inventory.jsonl"

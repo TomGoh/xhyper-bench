@@ -1,13 +1,22 @@
 """校验适配器回执的身份、执行结局、观测形状和证据引用。
 
-本模块只处理内存中的一批数据，在任何文件发布前运行。实际目标和产物中的非法标识
+本模块只处理内存中的一批数据，在回执入账前运行。实际目标和产物中的非法标识
 被标记并置空，其他合法观测仍可入账。同一计划内哪些观测可以比较，由报告层结合证据判断。
 """
 import json
 from pathlib import Path
-import re
 
-from ..measurements import validate_values
+from ..measurements import OPERATION_FIELDS, is_sha256_hex, observation_key, valid_components, validate_slot_owner
+
+
+def check_bindings(request, row):
+    """阶段、回执和观测行显式声明的归属必须与原始请求相符。"""
+    if not isinstance(row, dict):
+        raise ValueError("expected object")
+    validate_slot_owner(row, request.get("slot", {}))
+    for key in OPERATION_FIELDS:
+        if key in row and row[key] != request[key]:
+            raise ValueError(f"operation conflicts with {key}")
 
 
 def validate(request, receipt, *, previous_evidence_keys=None):
@@ -29,16 +38,12 @@ def validate(request, receipt, *, previous_evidence_keys=None):
         ValueError: 状态组合、证据名、标识、数值或观测形状不符合协议。
         TypeError: 元数据不能编码为 JSON，或观测键无法作为去重标识。
     """
-    if not isinstance(receipt, dict):
-        raise ValueError("receipt must be an object")
-    for key in ("plan_id", "attempt_id", "operation_id", "payload_sha256"):
-        if key in receipt and receipt[key] != request[key]:
-            raise ValueError("receipt does not identify the issued operation")
+    check_bindings(request, receipt)
     raw = receipt["evidence"]
     _validate_raw(raw, existing_keys=previous_evidence_keys)
     data = _outcome(receipt)
     valid_refs = set(raw) | set(previous_evidence_keys or ())
-    _validate_observations(data, raw, valid_refs=valid_refs)
+    _validate_observations(request, data, raw, valid_refs=valid_refs)
     # Reject non-finite values and non-portable metadata.
     json.dumps(data, sort_keys=True, ensure_ascii=False, allow_nan=False)
     return data, raw
@@ -54,14 +59,6 @@ def is_valid_evidence_key(key) -> bool:
         and key.split("/", 1)[0] != ".conflicts"
         and not any(p in (".", "..", "") for p in key.split("/"))
     )
-
-
-def _validate_optional_str(row, field):
-    """校验可选字段必须为 None 或非空非纯空白字符串。"""
-    if field in row and row[field] is not None:
-        val = row[field]
-        if not isinstance(val, str) or not val.strip():
-            raise ValueError(f"invalid {field}")
 
 
 def _validate_raw(raw, *, existing_keys=None):
@@ -123,7 +120,7 @@ def _outcome(receipt):
         data["actual_target_id"] = target
     if "actual_artifact_sha256" in receipt:
         sha = receipt["actual_artifact_sha256"]
-        if sha is not None and not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)):
+        if sha is not None and not is_sha256_hex(sha):
             issues_list = data.setdefault("identity_issues", [])
             if "invalid_actual_artifact_sha256" not in issues_list:
                 issues_list.append("invalid_actual_artifact_sha256")
@@ -131,28 +128,12 @@ def _outcome(receipt):
         data["actual_artifact_sha256"] = sha
     if "actual_artifact_components" in receipt:
         comps = receipt["actual_artifact_components"]
-        if comps is None:
-            data["actual_artifact_components"] = None
-        elif not isinstance(comps, dict):
+        if comps is not None and not valid_components(comps):
             issues_list = data.setdefault("identity_issues", [])
             if "invalid_actual_artifact_components" not in issues_list:
                 issues_list.append("invalid_actual_artifact_components")
-            data["actual_artifact_components"] = None
-        else:
-            valid_comps = {}
-            bad = False
-            for ck, cv in comps.items():
-                if isinstance(ck, str) and ck and isinstance(cv, str) and re.fullmatch(r"[0-9a-f]{64}", cv):
-                    valid_comps[ck] = cv
-                else:
-                    bad = True
-            if bad:
-                issues_list = data.setdefault("identity_issues", [])
-                if "invalid_actual_artifact_components" not in issues_list:
-                    issues_list.append("invalid_actual_artifact_components")
-                data["actual_artifact_components"] = None
-            else:
-                data["actual_artifact_components"] = valid_comps
+            comps = None
+        data["actual_artifact_components"] = None if comps is None else dict(comps)
     if (type(data["completed"]) is not bool
             or data["observation_end"] not in (
                 "endpoint", "target_exit", "deadline", "prerequisite", "interrupted", "observer_lost"
@@ -170,7 +151,7 @@ def _outcome(receipt):
     return data
 
 
-def _validate_observations(data, raw, *, valid_refs=None):
+def _validate_observations(request, data, raw, *, valid_refs=None):
     """按观测种类检验行结构、证据引用以及批次内的唯一性。"""
     allowed = set(raw) if valid_refs is None else set(valid_refs)
     for collection in ("metrics", "checks"):
@@ -179,49 +160,12 @@ def _validate_observations(data, raw, *, valid_refs=None):
             raise ValueError("expected observation list")
         seen = set()
         for row in items:
-            if not isinstance(row, dict):
-                raise ValueError("expected observation object")
+            check_bindings(request, row)
+            key = observation_key(collection, row)
             refs = row.get("evidence_refs", list(raw))
-            if (not isinstance(refs, list) or len(set(refs)) != len(refs)
-                    or any(r not in allowed for r in refs)):
+            if (not isinstance(refs, list) or any(not isinstance(r, str) or r not in allowed for r in refs)
+                    or len(set(refs)) != len(refs)):
                 raise ValueError("observation refers to missing evidence")
-            if collection == "checks":
-                if not isinstance(row["key"], str) or not row["key"] or "value" not in row:
-                    raise ValueError("invalid check")
-                for opt_field in ("role", "window", "stage", "metric_id", "status", "clock_domain"):
-                    _validate_optional_str(row, opt_field)
-                key = (row["key"], row.get("role"), row.get("window"), row.get("stage"), row.get("metric_id"))
-            else:
-                key = _metric_key(row)
             if key in seen:
                 raise ValueError("duplicate observation")
             seen.add(key)
-
-
-def _metric_key(row):
-    """校验单条实时指标并生成回执内的去重标识。
-
-    Args:
-        row: 含指标名、版本、单位、覆盖度、原因码和观测数值的行。实时回执显式提供
-            value、lower、upper 三项，缺失的数值用 None 表示。
-
-    Returns:
-        (metric_id, metric_version, window, observation_index)。省略的窗口为 None，序号默认为 0。
-
-    Raises:
-        KeyError: 描述或观测必填字段缺失。
-        ValueError: 版本、覆盖度、数值形态、序号或描述字段无效。
-    """
-    if (not isinstance(row["metric_id"], str) or not row["metric_id"]
-            or type(row["metric_version"]) is not int or row["metric_version"] < 1
-            or not isinstance(row["unit"], str) or not row["unit"]
-            or row["coverage"] not in ("none", "partial", "complete")
-            or not isinstance(row["reason_code"], str)):
-        raise ValueError("invalid metric descriptor")
-    for opt_field in ("clock_domain", "role", "window"):
-        _validate_optional_str(row, opt_field)
-    validate_values(row["observation_kind"], row["value"], row["lower"], row["upper"], row["metric_id"])
-    index = row.get("observation_index", 0)
-    if type(index) is not int or index < 0:
-        raise ValueError("invalid observation_index")
-    return row["metric_id"], row["metric_version"], row.get("window"), index

@@ -1,10 +1,10 @@
-"""从明确指定的本地 Python 文件加载可信扩展，记录版本与仓库身份，并检测漂移。
+"""加载可信扩展并记录可随冻结计划移交的源文件身份。
 
-加载器读取一次文件，计算字节摘要用于审计溯源，同时采集可选的语义版本号
-（EXTENSION_NAME / EXTENSION_VERSION）与所在 git 仓库/包目录的提交与脏状态信息。
-默认情况下，单文件字节变化会记为可追溯的漂移告警而非阻塞恢复，仅在显式启用 strict 模式、
-扩展名不符或声明的主版本号不兼容（含移除或非法版本）时拒绝加载。
+入口和依赖按内容核对，Git 提交及目录状态补充来源信息。控制器和工作进程
+共用同一份清单，后者不依赖 Git 并严格核对注册时的源码与版本。
 """
+from copy import deepcopy
+import hashlib
 import inspect
 import re
 import subprocess
@@ -47,28 +47,87 @@ def _parse_semver(version):
     return int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
 
 
+def _dependencies(entry, names):
+    """显式清单覆盖默认的同目录 Python 文件集合。只记录相对路径与文件摘要。"""
+    if names is None:
+        names = [p.name for p in entry.parent.glob("*.py")
+                 if p != entry and not p.is_symlink() and p.is_file()]
+    if not isinstance(names, (list, tuple)):
+        raise ValueError("EXTENSION_DEPENDENCIES must be a list of relative files")
+    result = {}
+    for name in names:
+        if (not isinstance(name, str) or not name or name in result or name == entry.name
+                or Path(name).as_posix() != name or Path(name).is_absolute() or ".." in Path(name).parts
+                or "\\" in name or any(ord(c) < 32 for c in name)):
+            raise ValueError(f"invalid EXTENSION_DEPENDENCIES entry: {name!r}")
+        path = entry.parent / name
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError(f"invalid EXTENSION_DEPENDENCIES file: {name!r}")
+        hasher = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        result[name] = hasher.hexdigest()
+    return dict(sorted(result.items()))
+
+
+def _validate_identity(entry, name, version, expected):
+    """名称变更和已声明版本的移除或主版本不兼容，均不能沿用原实验计划。"""
+    if name is not None and (not isinstance(name, str) or not name.strip()):
+        raise ValueError(f"invalid EXTENSION_NAME in {entry}")
+    if version is not None and _parse_semver(version) is None:
+        raise ValueError(f"invalid EXTENSION_VERSION in {entry}: {version!r}")
+    if expected.get("name") is not None and expected["name"] != name:
+        raise ValueError(f"extension name mismatch for {entry}: expected {expected['name']!r}, got {name!r}")
+    previous = expected.get("version")
+    if previous is not None:
+        if version is None:
+            raise ValueError(f"extension version removed for {entry}: expected {previous}")
+        parsed = _parse_semver(previous)
+        if parsed is None or parsed[0] != _parse_semver(version)[0]:
+            raise ValueError(f"incompatible extension major version for {entry}: "
+                             f"expected {previous}, got {version}")
+
+
+def _drift(expected, actual, *, include_git, strict):
+    """旧清单按已有字段比对。纯 Git 状态变化只追加审计记录。"""
+    fields = ["sha256", "version"]
+    if "dependencies" in expected:
+        fields.extend(("name", "dependencies"))
+    content_changed = any(expected.get(k) != actual.get(k) for k in fields
+                          if k in expected or "dependencies" in expected)
+    if strict and content_changed:
+        raise ValueError(f"extension changed since plan resolution: {actual['file']}")
+    git_fields = ("git_commit", "git_dirty") if include_git else ()
+    if not content_changed and all(expected.get(k) == actual.get(k) for k in git_fields):
+        return None
+    return {
+        f"{source}_{key}": manifest.get(key)
+        for key in (*fields, *git_fields)
+        for source, manifest in (("expected", expected), ("actual", actual))
+    }
+
+
 def load_extension(path, expected=None, *, strict=False, include_git=True):
-    """编译并执行扩展入口，返回模块、审计清单以及漂移说明。
+    """执行可信扩展入口并返回模块和清单。expected 可以是冻结清单或旧版入口摘要。
 
-    Args:
-        path: 能解析为本地文件的扩展路径。
-        expected: 可选的原计划扩展条目字典或旧式 SHA-256 字符串。
-        strict: 为真时要求字节摘要与原计划完全一致；为假时只拦截名称/主版本不兼容并记录漂移。
-        include_git: 为真时查询所在目录的 git 提交与脏状态；内部工作进程可设为 False 避免重复开销。
-
-    Returns:
-        (module, manifest) 二元组；manifest 包含 file、sha256、可选的 name/version/git 信息及 drift。
-
-    Raises:
-        ValueError: strict 模式下字节摘要不符，EXTENSION_NAME 不匹配，或语义版本号非法/被移除/主版本不兼容。
-        OSError: 入口文件无法读取。
+    strict 模式在执行前校验入口及已知依赖，加载后复核声明的版本与文件集合。
+    默认模式保留兼容变更的详细漂移记录。工作进程可以关闭 Git 查询。
     """
     path = Path(path).resolve()
     data = path.read_bytes()
     sha = digest(data)
-    expected_sha = expected.get("sha256") if isinstance(expected, dict) else expected
-    if strict and expected_sha and sha != expected_sha:
-        raise ValueError(f"extension changed since plan resolution: {path}")
+    pin = expected if isinstance(expected, dict) else {}
+    if isinstance(expected, str):
+        pin = {"sha256": expected}
+    if strict and pin:
+        if pin.get("sha256") != sha:
+            raise ValueError(f"extension changed since plan resolution: {path}")
+        if "dependencies" in pin:
+            known = pin["dependencies"]
+            if not isinstance(known, dict) or _dependencies(path, list(known)) != known:
+                raise ValueError(f"extension changed since plan resolution: {path}")
+
     name = f"_xhyper_bench_ext_{sha}"
     module = types.ModuleType(name)
     module.__file__ = str(path)
@@ -77,78 +136,24 @@ def load_extension(path, expected=None, *, strict=False, include_git=True):
     try:
         exec(compile(data, str(path), "exec"), module.__dict__)
         ext_name = getattr(module, "EXTENSION_NAME", None)
-        ext_version = getattr(module, "EXTENSION_VERSION", None)
-        if ext_name is not None and (not isinstance(ext_name, str) or not ext_name):
-            raise ValueError(f"invalid EXTENSION_NAME in {path.name}")
-        if ext_version is not None and _parse_semver(ext_version) is None:
-            raise ValueError(f"invalid EXTENSION_VERSION in {path.name}: {ext_version!r}")
-
-        expected_dict = expected if isinstance(expected, dict) else None
-        if expected_dict is not None:
-            expected_name = expected_dict.get("name")
-            if expected_name is not None and ext_name != expected_name:
-                raise ValueError(
-                    f"extension name mismatch for {path.name}: "
-                    f"expected {expected_name!r}, got {ext_name!r}"
-                )
-            expected_version = expected_dict.get("version")
-            if expected_version is not None:
-                if ext_version is None:
-                    raise ValueError(
-                        f"extension version removed for {path.name}: expected {expected_version}"
-                    )
-                exp_parsed = _parse_semver(expected_version)
-                cur_parsed = _parse_semver(ext_version)
-                if exp_parsed is None or cur_parsed is None or exp_parsed[0] != cur_parsed[0]:
-                    raise ValueError(
-                        f"incompatible extension major version for {path.name}: "
-                        f"expected {expected_version}, got {ext_version}"
-                    )
+        version = getattr(module, "EXTENSION_VERSION", None)
+        _validate_identity(path.name, ext_name, version, pin)
+        dependencies = _dependencies(path, getattr(module, "EXTENSION_DEPENDENCIES", None))
+        commit, dirty = _git_identity(path) if include_git else (None, None)
+        manifest = {"file": path.name, "sha256": sha, "dependencies": dependencies}
+        for field, value in (("name", ext_name), ("version", version),
+                             ("git_commit", commit), ("git_dirty", dirty)):
+            if value is not None:
+                manifest[field] = value
+        compare_git = include_git and isinstance(expected, dict)
+        drift = _drift(pin, manifest, include_git=compare_git, strict=strict) if pin else None
+        module.__xhyper_bench_manifest__ = deepcopy(manifest)
+        if drift:
+            manifest["drift"] = drift
+        return module, manifest
     except BaseException:
         sys.modules.pop(name, None)
         raise
-
-    commit, dirty = _git_identity(path) if include_git else (None, None)
-    manifest = {"file": path.name, "sha256": sha}
-    if ext_name is not None:
-        manifest["name"] = ext_name
-    if ext_version is not None:
-        manifest["version"] = ext_version
-    if commit is not None:
-        manifest["git_commit"] = commit
-        if dirty is not None:
-            manifest["git_dirty"] = dirty
-
-    expected_dict = expected if isinstance(expected, dict) else None
-    expected_commit = expected_dict.get("git_commit") if expected_dict is not None else None
-    expected_dirty = expected_dict.get("git_dirty") if expected_dict is not None else None
-    sha_changed = bool(expected_sha and sha != expected_sha)
-    commit_changed = bool(
-        include_git
-        and expected_dict is not None
-        and (expected_commit is not None or commit is not None)
-        and expected_commit != commit
-    )
-    dirty_changed = bool(
-        include_git
-        and expected_dict is not None
-        and (expected_dirty is not None or dirty is not None)
-        and expected_dirty != dirty
-    )
-    if sha_changed or commit_changed or dirty_changed:
-        drift = {
-            "expected_sha256": expected_sha,
-            "actual_sha256": sha,
-            "expected_version": expected_dict.get("version") if expected_dict is not None else None,
-            "actual_version": ext_version,
-            "expected_git_commit": expected_commit,
-            "actual_git_commit": commit,
-        }
-        if expected_dirty is not None or dirty is not None:
-            drift["expected_git_dirty"] = expected_dirty
-            drift["actual_git_dirty"] = dirty
-        manifest["drift"] = drift
-    return module, manifest
 
 
 def register_extensions(registry, paths, state_root, expected=None, *, strict=False, inventory=None):
@@ -161,7 +166,7 @@ def register_extensions(registry, paths, state_root, expected=None, *, strict=Fa
         paths: 按声明顺序排列的扩展入口 Path 列表。
         state_root: 传给注册回调的状态目录，调用前解析成绝对路径。
         expected: 可选的原计划清单，核对文件数量、顺序、文件名与版本兼容性。
-        strict: 为真时要求字节摘要与原计划完全一致；默认记录漂移而不阻塞续跑。
+        strict: 为真时要求入口、已登记依赖和已声明版本与原计划一致。
         inventory: 可选的本地目标清单字典，供接受 inventory 参数的插件绑定本地连接信息。
 
     Returns:

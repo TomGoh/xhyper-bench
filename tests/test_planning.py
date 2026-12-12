@@ -304,3 +304,37 @@ class PlannerTests(unittest.TestCase):
         self.registry.cases['two', 2]['metrics']['lat']['independent_unit'] = 'bogus'
         with self.assertRaisesRegex(PlanError, 'independent_unit'):
             self.plan()
+
+    def test_job_and_session_budgets(self):
+        budgets = {"queue_s": 7, "open_session_s": 8, "boot_s": 9, "stop_s": 4, "close_session_s": 10}
+        self.author["stage_timeouts"] = budgets
+        self.assertEqual(self.plan()["slots"][0]["stage_timeouts"], budgets)
+        for key in (*budgets, "invalid_s"):
+            self.author["stage_timeouts"] = {key: 0 if key in budgets else 2}
+            with self.subTest(key=key), self.assertRaises(PlanError):
+                self.plan()
+
+    def test_metric_contract_is_bound_per_variant(self):
+        descriptor = dict(metric_version=1, unit="ns", direction="lower",
+                          required_conditions=["host.mode", "guest.ready"],
+                          required_components=["kernel"], allowed_observation_kinds=["point", "interval"],
+                          start_event="launch", end_event="ready")
+        case = self.registry.cases["two", 2]
+        case["metrics"] = {"startup": descriptor}
+        self.registry.scenarios["test"]["condition_policy"]["guest.ready"] = "allowed_to_vary"
+        for artifact in self.inventory["artifact_sets"].values():
+            artifact["components"] = {"kernel": "c" * 64}
+        original = self.plan()["slots"][0]["metrics"]["startup"]
+        self.assertEqual(original, descriptor)
+        for field, value in (("required_conditions", ["unknown"]),
+                             ("required_components", ["missing"]),
+                             ("allowed_observation_kinds", []),
+                             ("allowed_observation_kinds", ["invalid"]),
+                             ("start_event", "  "), ("end_event", None)):
+            with self.subTest(field=field), self.assertRaisesRegex(PlanError, field):
+                case["metrics"]["startup"] = {**descriptor, field: value}
+                self.plan()
+        case["metrics"]["startup"] = descriptor
+        del self.inventory["artifact_sets"]["b"]["components"]
+        with self.assertRaisesRegex(PlanError, "variants.b.*required_components"):
+            self.plan()

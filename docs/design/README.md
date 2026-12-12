@@ -30,8 +30,8 @@
 | 拟定入口 | 外部行为 |
 | --- | --- |
 | `xhyper-bench plan INPUT --inventory LOCAL --out PLAN` | 校验输入、解析本地绑定、生成固定计划并记录扩展清单（含可选 `EXTENSION_NAME`/`EXTENSION_VERSION` 与目录 git 状态）；缺少必需绑定时列出路径与字段。可离线执行。 |
-| `xhyper-bench inspect PLAN [--inventory LOCAL]` | 按 `(adapter, target_id, variant_id, artifact_sha256, case_id, case_version, profiles, components)` 去重调用后端只读 `probe(slot)`，显示期望与实际能力、身份及组件差距。可选 `--inventory` 透传给接受 `inventory` 参数的插件。 |
-| `xhyper-bench run PLAN [--inventory LOCAL]` / `xhyper-bench resume PLAN_ID [--inventory LOCAL]` | 首次创建持久运行，或恢复并核对既有操作。默认允许插件非破坏性改动（含入口文件未变时的 git 提交/脏工作树漂移）并在未关闭计划中去重写入 `extension_drift`；主版本不兼容、名称变更、操作冻结的适配器协议不匹配（`protocol_mismatch` 保持挂起）或启用 `--strict-plugins` 时拒绝越界执行。已关闭计划重复运行返回原状态且不增修订号。 |
+| `xhyper-bench inspect PLAN [--inventory LOCAL]` | 按 `(adapter, target_id, variant_id, artifact_sha256, case_id, case_version, profiles, parameters, components)` 去重调用后端只读 `probe(slot)`，显示期望与实际能力、身份及组件差距。可选 `--inventory` 透传给接受 `inventory` 参数的插件。 |
+| `xhyper-bench run PLAN [--inventory LOCAL]` / `xhyper-bench resume PLAN_ID [--inventory LOCAL]` | 登记或恢复计划。核对[扩展身份和依赖](../modules/core.md#重载与漂移)，在未关闭计划内去重记录 `extension_drift`。恢复时保持已发出的操作协议，协议不符则挂起。已关闭计划返回原修订。 |
 | `xhyper-bench export PLAN_ID --out DIR` | 在一致的账本版本上导出，并校验清单与证据内容。保存未启动、运行中、中断及缺少证据的格和尝试。 |
 | `xhyper-bench report DIR… [--reference VARIANT]` | 校验导出版本及证据，离线重建分组、原值、分母、覆盖率与适用的分层比较。接收一组或多组导出。若多份计划的同名参考指向不同产物，须使用 `PLAN_ID/VARIANT` 选定参考；歧义时只返回候选身份。A/A 中不同格的同产物测量各自保留。 |
 | `xhyper-bench trend DIR… [--reference VARIANT] [--format json\|markdown]` | 按语义签名与时间排序生成跨计划/跨提交趋势（支持 JSON 或 CI Markdown 表格），保留全失败提交点与 `extension_drifts` 告警。 |
@@ -46,7 +46,7 @@ QEMU 场景的调度接口消费指定工作机条件、不可变启动描述和
 
 ## 作者输入与计划格
 
-`plan-v1.schema.json` 描述作者输入的结构。最小输入有格式版本、场景、至少一个变体、一组用例（直接列出或选择一个带版本的套件）、一个含执行顺序的区组，以及 `pairing`。字段缺省时，`analysis_set=primary`，`independent_unit=block`（另支持 `target`、`host_boot`、`guest_instance`），`max_attempts_per_slot=1`，`timeout_s` 是正式观察预算，起点由用例在计划中定义，缺省使用该版本用例的值。入场探测、预设准备、取证及清理可通过可选的 `stage_timeouts`（`probe_s` / `preset_s` / `collect_s` / `cleanup_s`）分别声明预算。场景提供默认角色、Profile、条件策略和参数；写出的解析计划必须展开这些值。Schema 之后执行语义检查：
+`plan-v1.schema.json` 描述作者输入的结构。最小输入有格式版本、场景、至少一个变体、一组用例（直接列出或选择一个带版本的套件）、一个含执行顺序的区组，以及 `pairing`。字段缺省时，`analysis_set=primary`，`independent_unit=block`（另支持 `target`、`host_boot`、`guest_instance`），`max_attempts_per_slot=1`，`timeout_s` 是正式观察预算，起点由用例在计划中定义，缺省使用该版本用例的值。可选的 [`stage_timeouts`](adapters.md#时间预算) 分开限制排队、会话、探测、预设、启动、取证和收尾。场景提供默认角色、Profile、条件策略和参数；写出的解析计划必须展开这些值。Schema 之后执行语义检查：
 
 - 拒绝重复 JSON 键，校验 `instance_id`（缺省为 `case_id`）和 `block_id` 唯一，各顺序只引用存在的变体，每个变体至少出现一次。允许某区组只覆盖计划中的部分版本。每格以本计划内的 `(block_id, variant_id, instance_id)` 唯一标识，按区组顺序、区组内变体顺序和输入用例顺序生成 `slot_id`；因此同一 `case_id` 可通过不同 `instance_id` 在同一计划内多次实例化不同参数组合。
 - `cases` 与 `suite` 二选一。套件注册项以 `(suite_id, suite_version)` 指定有序的用例版本和参数，解析后总是输出实际 case 列表。`observers` 可选，默认采用场景的轻量观测集；额外跟踪的名称、版本、权限、采样方式与预计扰动进入快照。诊断观测需要 `analysis_set=diagnostic`。
@@ -62,7 +62,7 @@ Profile 注册项含 `id/version`、角色、平台族/型号和 OS 匹配条件
 
 1. 默认 Profile 为每项提供控制端可取的时间、只读条件和能力探测。显式指定 ID 时验证角色与平台匹配；`auto` 先按已验证型号与 OS 匹配，再按平台族与 OS、OS 通用、默认选择。同一优先级的两个有效匹配视为歧义并列出候选。自动选择使用本地目标描述，现场回读不符时记录差异并要求新的展开计划。
 2. 依次应用默认值、选中的平台 Profile、场景和显式 `overrides`（支持布尔、整数、有限浮点数、字符串与数组）。每项设置支持强弱约束 `enforcement`（`required` / `best_effort` / `record_only`，缺省 `required`），子 Profile 收窄范围与后续覆盖均继承有效约束，`condition_policy=record_only` 统一降级 `required` 与 `best_effort`。拒绝未知字段、单位或范围错误、不能应用于该角色的参数。最终值逐项保留来源、约束策略及实现版本。设置器在应用前通过写前日志与增量检查点持久化前值，执行完毕或异常恢复时按归属还原并回读。
-3. 场景声明哪些条件属于被测变量、需要保持一致或仅观察；指标声明哪些条件决定自己的口径。作者可收紧或显式选择场景支持的其他实验条件，不能用覆盖删除某个指标成立所必需的身份或端点。计划冲突在执行前报出。实际值缺失且用例仍可执行时保存原值，受影响的指标标记可比性未定。新增平台可先用默认 Profile、显式条件及通用用例，再逐步登记已验证的读写器。
+3. 场景声明哪些条件属于被测变量、需要保持一致或仅观察；用例在[每项指标](../modules/planning.md#为每项指标冻结测量条件)中声明额外条件、所需组件、事件端点及观测类型。作者可收紧或显式选择场景支持的其他实验条件，不能用覆盖删除某个指标成立所必需的身份或端点。计划冲突在执行前报出。实际值缺失且用例仍可执行时保存原值，受影响的指标标记可比性未定。新增平台可先用默认 Profile、显式条件及通用用例，再逐步登记已验证的读写器。
 4. 配置回读、外部环境校准和候选路径的正向回执分别产出证据。校准阈值由该平台独立 A/A 数据和已知扰动确定。延迟候选本身时，正确结果是运行仍收录并显示变慢。只影响某类指标的探测缺失只限制那类比较。 [Profile 初稿](../platform-profiles.md) · [校准及反例](measurement.md)
 
 例：`guest.balloon.enabled` 的输入是布尔值，读取器检查当前 Guest 的有效设备/启动参数；Host 回收属性和实际驻留字节另行记录。`worker.qemu.accel` 的输入是场景支持的加速方式，读取器核对实际执行进程及后端证据。显式选定加速器失败后切换模式必须形成不同的条件组。平台、OS、Hypervisor 版本与负载选择分别登记，可以复用同一 PD2508 Host Profile 测不同后端。

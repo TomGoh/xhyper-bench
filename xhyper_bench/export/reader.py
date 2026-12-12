@@ -45,9 +45,10 @@ def _verified_snapshot(root):
     plan = parse_object((root / PLAN_FILE).read_bytes())
     meta = parse_object((root / METADATA_FILE).read_bytes())
     if (type(meta.get("schema_version")) is not int or meta["schema_version"] != FORMAT_VERSION
-            or meta["plan_id"] != plan["plan_id"]
-            or meta["plan_sha256"] != digests[PLAN_FILE]
-            or type(meta["revision"]) is not int or meta["revision"] < 0):
+            or not isinstance(plan.get("plan_id"), str) or not plan["plan_id"].strip()
+            or meta.get("plan_id") != plan["plan_id"] or meta.get("plan_sha256") != digests[PLAN_FILE]
+            or not isinstance(meta.get("row_counts"), dict)
+            or type(meta.get("revision")) is not int or meta["revision"] < 0):
         raise ValueError("inconsistent snapshot header")
     snap = {**meta, "plan": plan}
     for name, filename in TABLE_FILES.items():
@@ -58,7 +59,8 @@ def _verified_snapshot(root):
             raise ValueError(f"row count mismatch for {filename}")
     for row in snap["evidence"]:
         path = evidence_path(root, row)
-        if digests.get(row["path"]) != row["sha256"] or path.stat().st_size != row["size"]:
+        if (row["path"] not in digests or digests[row["path"]] != row.get("sha256")
+                or type(row.get("size")) is not int or path.stat().st_size != row["size"]):
             raise ValueError(f"evidence mismatch for {row['path']}")
         required.add(row["path"])
     actual = set()

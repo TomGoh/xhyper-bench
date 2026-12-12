@@ -1,12 +1,41 @@
 """执行和报告共用的观测数值与公共字段约束。
 
-kind 确定 value、lower、upper 的组合。实时回执与已有快照各自决定如何读取缺失字段，再用同一规则验证数值、时钟域与组件摘要格式。单位、指标版本、采样覆盖和公平性由上层核对。
+实时回执和离线快照共用检查与指标的字段约束及唯一键。
+上层依据冻结计划决定观测是否满足比较条件。
 """
 
 import math
 import re
 
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+OPERATION_FIELDS = ("plan_id", "attempt_id", "operation_id", "payload_sha256")
+SLOT_FIELDS = ("slot_id", "block_id", "variant_id", "case_id", "case_version",
+               "instance_id", "target_id", "adapter")
+
+
+def validate_slot_owner(row, slot):
+    """显式归属须与冻结计划格相同，旧计划以用例标识作为实例标识。"""
+    for field in SLOT_FIELDS:
+        if field not in row:
+            continue
+        expected = slot.get(field, slot.get("case_id") if field == "instance_id" else None)
+        if type(row[field]) is not type(expected) or row[field] != expected:
+            raise ValueError(f"{field} owner mismatch for {row.get('attempt_id')}")
+
+
+def is_control_evidence_path(path):
+    """判断证据路径是否属于控制面生命周期/清理/恢复记录，不能充当正式指标的测量来源。"""
+    if not isinstance(path, str) or not path:
+        return True
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return True
+    rel_parts = parts[3:] if len(parts) >= 4 and parts[0] == "attempts" and parts[2] == "raw" else parts
+    if not rel_parts:
+        return True
+    control = {"preflight", "lifecycle", "cleanup", "recovery"}
+    return (rel_parts[-1] in {f"{name}.json" for name in control}
+            or any(part in control for part in rel_parts[:-1]))
 
 
 def is_sha256_hex(value):
@@ -83,3 +112,46 @@ def validate_values(kind, value, lower, upper, metric_id):
         raise ValueError(f"unsupported observation kind {kind}")
     if not valid:
         raise ValueError(f"invalid {kind} observation for {metric_id}")
+
+
+def valid_components(components):
+    """判断组件清单是否将非空名称映射到规范的 SHA-256 摘要。"""
+    return isinstance(components, dict) and all(
+        isinstance(name, str) and name.strip() and is_sha256_hex(value)
+        for name, value in components.items()
+    )
+
+
+def observation_key(table, row, *, historical=False):
+    """先验证观测字段再生成可哈希的尝试内唯一键。旧快照可以省略空数值字段。"""
+    if not isinstance(row, dict):
+        raise ValueError("expected observation object")
+    validate_clock_domain(row.get("clock_domain"), plan_id=row.get("plan_id"),
+                          attempt_id=row.get("attempt_id"), metric_id=row.get("metric_id"))
+    extra_fields = ("start_event", "end_event") if table == "metrics" else ("status",)
+    for field in ("role", "window", "stage", "metric_id", *extra_fields):
+        value = row.get(field)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"invalid {field}")
+    index = row.get("observation_index", 0)
+    if type(index) is not int or index < 0:
+        raise ValueError("invalid observation_index")
+
+    if table == "checks":
+        if not isinstance(row.get("key"), str) or not row["key"].strip() or "value" not in row:
+            raise ValueError("invalid check")
+        return (row["key"], row.get("role"), row.get("window"), row.get("stage"),
+                row.get("metric_id"), index)
+
+    if table != "metrics":
+        raise ValueError(f"unexpected observation table {table}")
+    if (not row.get("metric_id") or type(row.get("metric_version")) is not int
+            or row["metric_version"] < 1 or not isinstance(row.get("unit"), str)
+            or not row["unit"].strip() or row.get("coverage") not in ("none", "partial", "complete")
+            or not isinstance(row.get("reason_code"), str)):
+        raise ValueError("invalid metric descriptor")
+    if not historical and not {"value", "lower", "upper"} <= row.keys():
+        raise ValueError("metric must supply value, lower and upper")
+    validate_values(row.get("observation_kind"), row.get("value"), row.get("lower"),
+                    row.get("upper"), row["metric_id"])
+    return row["metric_id"], row["metric_version"], row.get("window"), index

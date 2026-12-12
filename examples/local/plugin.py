@@ -67,12 +67,14 @@ def register(registry, *, state_root):
 
 def probe(slot):
     """回读逻辑目标身份、示例产物摘要及当前进程的环境事实。"""
+    mode = os.getenv("XHYPER_FIXTURE_MODE")
+    tuning = os.getenv("XHYPER_FIXTURE_TUNING", "optimal")
     return {
         "actual_target_id": "local-fixture",
         "artifact_sha256": hashlib.sha256(PAYLOAD).hexdigest(),
         "facts": {
-            "host.mode": os.getenv("XHYPER_FIXTURE_MODE"),
-            "host.tuning": os.getenv("XHYPER_FIXTURE_TUNING", "optimal"),
+            "host.mode": mode if mode == "check" else None,
+            "host.tuning": tuning if tuning in ("optimal", "fallback") else None,
             "host.machine": os.uname().nodename,
         },
         "capabilities": [],
@@ -80,17 +82,17 @@ def probe(slot):
 
 
 def prepare(slot):
-    """把 host.mode 写入环境并记录前值，供 LocalAdapter 在收尾或崩溃恢复时还原。"""
+    """进程环境由本地适配器自动还原。示例只登记该设置的归属。"""
     settings = slot["profiles"]["host"]["settings"]
     mode = settings["host.mode"]["value"]
-    prev_mode = os.environ.get("XHYPER_FIXTURE_MODE")
     os.environ["XHYPER_FIXTURE_MODE"] = mode
-    return {"host.mode": {"previous": prev_mode, "applied": mode}}
+    return {"host.mode": {"owner": "environment"}}
 
 
 def restore(slot, applied):
-    """核验并还原 prepare 期间修改的设置。"""
-    return {"cleanup_state": "verified", "checks": []}
+    """环境由适配器核验。遇到其他设置时要求对应插件提供专门的恢复器。"""
+    verified = applied == {"host.mode": {"owner": "environment"}}
+    return {"cleanup_state": "verified" if verified else "held_unknown", "checks": []}
 
 
 def calibrate(slot):

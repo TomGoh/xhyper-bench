@@ -10,6 +10,7 @@ import time
 
 from ..extensions import load_extension
 from ..files import encoded, publish, read_json
+from ..measurements import OPERATION_FIELDS, SLOT_FIELDS
 from .protocol import receipt
 
 
@@ -26,11 +27,11 @@ def execute(directory, sender, ready_fd=None):
 
     request = read_json(directory / "request.json")
     operation = request["operation"]
-    expected_sha = request.get("extension_sha256")
+    expected = request.get("extension_manifest") or request.get("extension_sha256")
     module, _ = load_extension(
         request["extension"],
-        expected_sha,
-        strict=bool(expected_sha),
+        expected,
+        strict=bool(expected),
         include_git=False,
     )
 
@@ -51,7 +52,9 @@ def execute(directory, sender, ready_fd=None):
         result["reason_code"] = outcome["reason_code"]
     if "checks" in outcome:
         result["checks"] = outcome["checks"]
-    for unit_key in ("host_boot_id", "guest_instance_id", "actual_artifact_components"):
-        if unit_key in outcome and outcome[unit_key] is not None:
-            result[unit_key] = outcome[unit_key]
+    for field in ("host_boot_id", "guest_instance_id", "actual_artifact_components",
+                  "actual_target_id", "actual_artifact_sha256", "identity_issues",
+                  "artifact_sha256", *OPERATION_FIELDS, *SLOT_FIELDS):
+        if field in outcome:
+            result[field] = outcome[field]
     publish(directory / "outcome.json", encoded(result))

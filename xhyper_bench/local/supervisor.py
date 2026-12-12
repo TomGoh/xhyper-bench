@@ -1,9 +1,4 @@
-"""持有 Linux 工作进程组，按观察超时监督负载执行并记录进程身份以支持崩溃后清理。
-
-监督进程创建新会话隔离工作进程树，通过启动同步管道确保含 PID 与 /proc/<pid>/stat
-启动刻度的 worker.json 落盘后再放行子进程，通过 pidfd 与全整数纳秒截止时刻监听退出；
-结束、超时或崩溃恢复时核对启动刻度并扫描进程组全部存活成员，杜绝 PID 复用误杀与孤儿后代漏杀。
-"""
+"""监督本地前台工作进程，使用启动管道、进程身份和同一会话内的成员核验隔离尝试。"""
 
 import errno
 import os
@@ -12,12 +7,17 @@ import select
 import signal
 import subprocess
 import time
+from uuid import UUID
 
 from ..files import encoded, publish, read_json
 from .protocol import child_command, child_environment, receipt
 
 _DEAD_STATES = ("Z", "X", "x")
 _NS_PER_SEC = 1_000_000_000
+DEFAULT_STOP_S = 2
+_BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+# 仅在直接子进程未能按时退出时保留 Popen，避免丢失随后的 waitpid。
+_unreaped = {}
 
 
 class ProcUnobservableError(OSError):
@@ -31,7 +31,7 @@ def _parse_proc_stat(pid: int) -> tuple[str, int, int, int] | None:
     权限受限、其他非 ENOENT/ESRCH 的 OSError 或格式异常时抛出 ProcUnobservableError。
     """
     try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
     except (FileNotFoundError, ProcessLookupError):
         return None
     except OSError as exc:
@@ -64,7 +64,7 @@ def proc_start_ticks(pid: int) -> int | None:
     return info[1]
 
 
-def _pgid_live_members(pgid: int, min_start_ticks: int) -> list[int]:
+def _pgid_live_members(pgid: int, min_start_ticks: int) -> list[tuple[int, int]]:
     """扫描 /proc 查找属于目标进程组或会话且尚未退出的合法成员（含组长已退出的孤儿后代）。
 
     枚举 /proc 或读取成员 stat 遇到权限不足或其他非 ENOENT/ESRCH 错误时抛出 ProcUnobservableError。
@@ -85,7 +85,7 @@ def _pgid_live_members(pgid: int, min_start_ticks: int) -> list[int]:
         if state in _DEAD_STATES:
             continue
         if (pgrp == pgid or session == pgid) and starttime >= min_start_ticks:
-            members.append(member_pid)
+            members.append((member_pid, starttime))
     return members
 
 
@@ -111,20 +111,49 @@ def _wait_for_exit(child, notice, directory, prepare_timeout, observation_timeou
         os.close(pidfd)
 
 
+def _authorize_worker(child, directory):
+    """只有启动身份可查且已同步落盘时，调用方才能发送启动字节。"""
+    try:
+        identity = proc_identity(child.pid)
+        boot_id = _BOOT_ID.read_text().strip()
+    except OSError:
+        return False
+    if not boot_id or identity is None or identity[0] in _DEAD_STATES:
+        return False
+    publish(directory / "worker.json", encoded({
+        "pid": child.pid, "pgid": child.pid, "start_ticks": identity[1], "boot_id": boot_id,
+    }))
+    return True
+
+
+def _stop_child(child, directory, timeout):
+    """停止尚未被回收的直接子进程，同会话成员使用剩余预算。"""
+    deadline = time.monotonic() + timeout
+    child.kill()
+    try:
+        code = child.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        _unreaped[directory] = child
+        return None, "held_unknown"
+    return code, kill_recorded_worker(directory, timeout_s=max(0, deadline - time.monotonic()))
+
+
 def run_isolated_case(directory: Path, request: dict, env_overrides: dict[str, str | None] | None = None):
-    """在独立进程组与私有工作目录内运行负载，超时强制清理进程组并返回执行结果字典。"""
+    """启动和正式观察分别计时，退出或异常时先确认写入者停止再向引擎交付文件。"""
     scratch = directory / "work"
     scratch.mkdir(exist_ok=True, mode=0o700)
-    env = child_environment()
+    env = child_environment(request.get("worker_env_keys", ()))
     for key, val in (env_overrides or {}).items():
         if val is None:
             env.pop(key, None)
         else:
             env[key] = val
 
-    stdout_path = directory / "stdout"
-    stderr_path = directory / "stderr"
-    with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+    operation = request["operation"]
+    limits = operation["slot"].get("stage_timeouts", {})
+    boot_s = limits.get("boot_s", request.get("prepare_timeout_s", 60))
+    stop_s = limits.get("stop_s", DEFAULT_STOP_S)
+    with (directory / "stdout").open("wb") as stdout, (directory / "stderr").open("wb") as stderr:
         notice_r, notice_w = os.pipe()
         ready_r, ready_w = os.pipe()
         try:
@@ -138,43 +167,35 @@ def run_isolated_case(directory: Path, request: dict, env_overrides: dict[str, s
                 os.close(notice_w)
                 os.close(ready_r)
             try:
-                try:
-                    identity = proc_identity(child.pid)
-                except ProcUnobservableError:
-                    identity = None
-                worker_meta = {
-                    "pid": child.pid,
-                    "pgid": child.pid,
-                    "start_ticks": identity[1] if identity is not None else None,
-                }
-                publish(directory / "worker.json", encoded(worker_meta))
-                try:
-                    os.write(ready_w, b"1")
-                except BrokenPipeError:
-                    pass
-                finally:
-                    os.close(ready_w)
-                    ready_w = -1
-                timed_out, deadline_ns = _wait_for_exit(
-                    child, notice_r, directory,
-                    request.get("prepare_timeout_s", 60),
-                    request["operation"]["timeout_s"],
-                )
+                authorized = _authorize_worker(child, directory)
+                if authorized:
+                    try:
+                        os.write(ready_w, b"1")
+                    except BrokenPipeError:
+                        pass
+                    timed_out, deadline_ns = _wait_for_exit(
+                        child, notice_r, directory, boot_s, operation["timeout_s"],
+                    )
             finally:
-                if ready_w >= 0:
-                    os.close(ready_w)
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                returncode = child.wait()
-                kill_recorded_worker(directory)
+                returncode, stopped = _stop_child(child, directory, stop_s)
         finally:
+            os.close(ready_w)
             os.close(notice_r)
-        for stream in (stdout, stderr):
-            stream.flush()
-            os.fsync(stream.fileno())
-    return _outcome(directory, returncode, timed_out, deadline_ns)
+        if stopped != "held_unknown":
+            for stream in (stdout, stderr):
+                stream.flush()
+                os.fsync(stream.fileno())
+
+    if stopped == "held_unknown":
+        result = receipt("interrupted", False, False, None, reason_code="worker_stop_unconfirmed")
+        result.update(worker_cleanup=stopped, start_state="unknown", target_state="unknown")
+        return result
+    if not authorized:
+        return receipt("prerequisite", False, False, None, reason_code="worker_identity_unavailable",
+                       worker_cleanup=stopped)
+    result = _outcome(directory, returncode, timed_out, deadline_ns)
+    result["worker_cleanup"] = stopped
+    return result
 
 
 def _outcome(directory: Path, returncode: int, timed_out: bool, deadline_ns: int):
@@ -197,73 +218,68 @@ def _outcome(directory: Path, returncode: int, timed_out: bool, deadline_ns: int
     return result
 
 
-def kill_recorded_worker(directory: Path) -> str:
-    """在崩溃恢复或收尾时核对 worker.json 的 PID、启动刻度与进程组全部成员，安全终止残留进程树。"""
-    meta_path = directory / "worker.json"
-    if not meta_path.is_file():
-        return "not_needed"
-    meta = read_json(meta_path)
+def _stop_member(pid, ticks, session_id):
+    """先取得 pidfd，再重新核对成员归属和刻度，避免对复用后的数字 PID 发信号。"""
+    try:
+        fd = os.pidfd_open(pid)
+        try:
+            current = _parse_proc_stat(pid)
+            if current is None:
+                return
+            state, group, session, start = current
+            if state not in _DEAD_STATES and ticks == start and session_id in (group, session):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        finally:
+            os.close(fd)
+    except ProcessLookupError:
+        pass
+
+
+def kill_recorded_worker(directory: Path, *, timeout_s=DEFAULT_STOP_S) -> str:
+    """确认工作会话内没有存活成员。启动记录失效、进程不可查或超期时保留占用。"""
+    child = _unreaped.get(directory)
+    if child is not None:
+        if child.poll() is None:
+            return "held_unknown"
+        del _unreaped[directory]
+    try:
+        meta = read_json(directory / "worker.json")
+    except FileNotFoundError:
+        return "held_unknown" if (directory / "started.json").exists() else "not_needed"
+    except (OSError, ValueError):
+        return "held_unknown"
+    if not isinstance(meta, dict):
+        return "held_unknown"
     pid = meta.get("pid")
     pgid = meta.get("pgid", pid)
     expected_ticks = meta.get("start_ticks")
-    if type(pid) is not int or type(pgid) is not int or pid <= 0 or pgid <= 0:
-        return "not_needed"
-    if type(expected_ticks) is not int:
-        # Never signal a raw PID without a verified start_ticks anchor.
-        return "verified" if (directory / "receipt.json").is_file() else "held_unknown"
+    if (type(pid) is not int or pid <= 0 or type(pgid) is not int or pgid != pid
+            or type(expected_ticks) is not int or expected_ticks < 0):
+        return "held_unknown"
 
+    deadline = time.monotonic() + timeout_s
     try:
-        leader = proc_identity(pid)
-    except ProcUnobservableError:
-        return "held_unknown"
-    if leader is not None and leader[1] != expected_ticks:
-        # PID has been reused by an unrelated process; Linux keeps struct pid pinned while
-        # any task shares this pgid/sid, so reuse guarantees our group is completely gone.
-        return "verified"
-
-    leader_alive = leader is not None and leader[0] not in _DEAD_STATES
-    try:
-        members = _pgid_live_members(pgid, expected_ticks)
-    except ProcUnobservableError:
-        return "held_unknown"
-    if not leader_alive and not members:
-        return "verified"
-
-    def _signal_group(live_members):
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            return False
-        for mpid in live_members:
-            try:
-                os.kill(mpid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                return False
-        return True
-
-    if not _signal_group(members):
-        return "held_unknown"
-
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        try:
+        if "boot_id" in meta:
+            boot_id = _BOOT_ID.read_text().strip()
+            if not isinstance(meta["boot_id"], str):
+                return "held_unknown"
+            if UUID(meta["boot_id"]) != UUID(boot_id):
+                return "verified"
+        while True:
             leader = proc_identity(pid)
-        except ProcUnobservableError:
-            return "held_unknown"
-        if leader is not None and leader[1] != expected_ticks:
-            return "verified"
-        leader_alive = leader is not None and leader[0] not in _DEAD_STATES
-        try:
+            # 在同一个 PID 命名空间中，存活的进程组或会话会阻止其标识被另一个进程复用。
+            if leader is not None and leader[1] != expected_ticks:
+                return "verified"
             members = _pgid_live_members(pgid, expected_ticks)
-        except ProcUnobservableError:
-            return "held_unknown"
-        if not leader_alive and not members:
-            return "verified"
-        if not _signal_group(members):
-            return "held_unknown"
-        time.sleep(0.01)
-    return "held_unknown"
+            if not members and (leader is None or leader[0] in _DEAD_STATES):
+                return "verified"
+            for member, ticks in members:
+                if time.monotonic() >= deadline:
+                    return "held_unknown"
+                _stop_member(member, ticks, pgid)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "held_unknown"
+            time.sleep(min(0.01, remaining))
+    except (OSError, ValueError, OverflowError):
+        return "held_unknown"

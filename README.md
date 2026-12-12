@@ -57,22 +57,26 @@ PY
 | 命令 | 何时使用 | 从哪里读、向哪里写 |
 | --- | --- | --- |
 | `plan` | 准备新实验 | 读作者 JSON、inventory 和插件，向 `--out` 写新计划。再次展开会产生新的计划 ID。 |
-| `inspect` | 运行前查看目标 | 读冻结文件（可选 `--inventory` 传给插件），按 `(adapter, target_id)` 去重调用可选 `probe(slot)` 并列出预期与实际身份。 |
+| `inspect` | 运行前查看目标 | 对相同的目标、后端、变体、产物、用例、参数和 Profile 复用只读探测。可用 `--inventory` 提供本地绑定。 |
 | `run` | 登记并推进计划 | 读冻结文件并校验插件（可选 `--inventory`），在 `--state-root` 建立账本，写入尝试、漂移事件和回执。 |
 | `resume` | 继续原实验 | 用同一状态根、原计划 ID 和对应的插件（可选 `--inventory`），从账本恢复，再推进仍可执行的格。已结束的计划保持原修订不变。 |
 | `export` | 归档当前修订 | 以账本的一致快照为准，核对原始文件，归档修订并写入指定导出目录。 |
 | `report` | 离线查看结果或选择新的参考版本 | 读一个或多个完整导出目录，向标准输出写 JSON。可以把整个导出目录复制到装有本包的另一台机器。 |
 | `trend` | 跨计划/跨提交趋势对比 | 读多份导出目录，按语义签名与时间排序生成趋势 JSON 或 CI Markdown 表格（`--format markdown`）。 |
 
-共享状态根下，`state.sqlite3` 存放计划、操作、资源占用和事件；`locks/` 用于同计划控制端互斥；本地后端的 `receivers/<operation_id>/` 保存接收端请求、回执、写前日志 `preset_state.json` 以及仅限本机 `0o600` 读取的环境变量还原记录 `private_env.json`（不进入导出或报告）。引擎在 `runs/<plan_id>/` 内保留冻结计划与 `attempts/<attempt_id>/raw/` 原始字节。导出时 `exports/<revision>/` 保存已核验的修订，`CURRENT` 指向最新发布的修订号。 [执行存储设计](docs/modules/engine.md) · [快照格式与发布顺序](docs/modules/export.md)
+共享状态根中的 `state.sqlite3` 管理资源、会话和操作，`locks/` 负责计划互斥。本地后端将恢复材料保留在 `receivers/<operation_id>/`。归档时请使用 `export` 生成的独立快照。直接共享状态目录会一并分享私有文件。 [执行存储](docs/modules/engine.md) · [快照格式](docs/modules/export.md)
 
 ## 中断后如何恢复（Slot 边界安全清理）
 
 ![恢复时序：控制端先登记操作意图再交付；恢复时五阶段后端在 Slot 边界清理残留并还原预设，兼容后端按原操作 ID 查询回执，随后落盘证据并更新资源占用。](docs/figures/recovery.svg)
 
-性能评测中，一次尝试（Slot / Attempt）是不可分割的计分原子。推荐使用五阶段生命周期适配器 `StagedAdapter`：`probe → apply_preset → run_case → collect → cleanup_and_restore`。`apply_preset` 在调用 `prepare` 执行外部写入前即把写前日志落盘到 `preset_state.json` 与账本检查点（环境变量原值仅留在本地 `0o600` 文件中，绝不泄漏到导出与报告）；无论正常结束、超时还是异常，`cleanup_and_restore` 都在 `finally` 中执行。 [五阶段协议](xhyper_bench/adapters.py) · [操作交付](xhyper_bench/engine/operations.py) · [本地后端分工](docs/modules/local.md)
+一个计划格可以重试，每次尝试独立保留自己的证据。五阶段适配器依次探测、应用预设、执行用例、采集和清理。修改设备前要先提交恢复记录。引擎在清理前接管原始文件。[后端协议](docs/design/adapters.md) · [本地插件](docs/extensions.md)
 
-控制端在尝试中途退出后，使用原来的 `--state-root` 和插件执行 `resume <plan_id>`。恢复只发生在 **Slot 与 Slot 之间**：引擎调用 `cleanup_and_restore` 核对进程身份并终止残留进程组、把持久化记录的预设还原为前值，再把该次受污染的尝试记为 `interrupted`（不计入有效成绩）并释放资源，随后按重试预算重跑或直接推进下一格。若清理本身仍无法确认（如非空预设缺少 `restore`、`/proc` 权限受限或准备阶段硬崩溃后未获确认还原），引擎保留占用并记录 `held_unknown`。 [恢复测试场景](docs/modules/fixtures.md)
+控制端退出后，用原来的 `--state-root` 和插件运行 `resume <plan_id>`。
+
+- 尚未发出的操作可以再次探测，继续使用原尝试。
+- 已发出但没有有效回执的五阶段操作只做清理和取证。引擎将该次尝试记为 `interrupted`，按剩余预算决定是否另起一次尝试。
+- 已收到测量回执的操作保留原值，恢复只补齐清理结论。无法确认时，`held_unknown` 会阻止资源移交。跨格会话还须确认关闭。
 
 ## 如何判断结果可比与单机统计口径
 
@@ -80,7 +84,14 @@ PY
 
 再看 `observations`。每行保留原值、实测目标、证据引用、`eligibility` 和 `exclusions`。Profile 设置支持 `required`（硬门槛）、`best_effort`（软预设，无法满足时记 `degraded` 继续运行并按实际条件分组）和 `record_only`（只读记录）。身份或硬约束冲突、必需条件缺少证据、观测不完整、来自重试等情况，都会留下可追踪的原因。
 
-最后看 `groups[].comparisons`。计划可显式声明顶层独立重复单元 `independent_unit`（默认 `block`，另支持 `target`、`host_boot`、`guest_instance`）。单机配对与双机独立场景使用确定性多层分层非参数自助法（Hierarchical Bootstrap，独立单元数不少于 6 时输出 95% 区间，3 到 5 个单元输出探索性区间与欠覆盖提示），并显式标注 `inference_scope`（如 `within_machine`、`within_device_pair_confounded`、`across_machines`）、`distinct_targets` 及实测噪声地板 `noise_floor`；样本数足够时同时保留精确符号区间。跨多次 CI 导出的趋势对比使用 `trend` 子命令。 [可比条件、分母与估计量](docs/modules/reporting.md)
+最后看 `groups[].comparisons`。计划的顶层独立单元 `independent_unit` 默认为 `block`，也可选 `target`、`host_boot` 或 `guest_instance`。对可比较的点值，区间门槛取决于实验设计。
+
+| 比较方式 | 探索性区间 | 正式 95% 主区间 |
+| --- | --- | --- |
+| 同目标区组配对 | 3 至 5 个独立配对单元 | 至少 6 个独立配对单元 |
+| 独立两组 | 较小组有 3 至 6 个独立单元 | 两组各至少 7 个独立单元 |
+
+报告同时给出适用范围 `inference_scope`、目标数量及实测波动 `noise_floor`。清理待定的尝试保留原值，正式汇总排除该次成绩。持续集成应检查 `finalized`、覆盖率和指标资格。跨提交使用 `trend`，参考变体有歧义时指定 `计划标识/变体名`。 [测量与统计](docs/modules/reporting.md)
 
 ## 从哪里扩展
 
@@ -91,4 +102,4 @@ PY
 | 调整数值或比较算法 | 实时回执和快照共用数值形态规则；可比性、覆盖率、分层自助法与跨计划趋势分别有独立模块。[共享数值约束](docs/modules/core.md) · [分析模块](docs/modules/reporting.md) |
 | 查找设计决策、平台路线或文献 | 当前代码行为见[实现索引](xhyper_bench/README.md)；规划中的平台与负载见[总体设计](docs/design/README.md)、[平台 Profile](docs/platform-profiles.md) 和[负载目录](docs/workload-catalog.md)。资料出处见[研究与工业参考](artifacts/reference/README.md)。 |
 
-插件入口记录可选的语义版本号（`EXTENSION_NAME` / `EXTENSION_VERSION`）、所在 git 提交及字节摘要。默认情况下，修改注释或修复小缺陷会在账本中写入 `extension_drift` 审计事件而不阻塞 `resume`；主版本号不兼容或显式传入 `--strict-plugins` 时才拒绝加载。已导出的快照可以直接离线分析。
+插件清单记录入口、依赖摘要、可选的名称与版本及目录 Git 状态。兼容变动默认记录 `extension_drift`，严格内容校验使用 `--strict-plugins`。已导出的快照可独立分析。[插件升级规则](docs/extensions.md#扩展身份与升级)

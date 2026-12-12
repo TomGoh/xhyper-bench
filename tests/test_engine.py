@@ -1075,7 +1075,7 @@ class EngineTests(unittest.TestCase):
             except ProcessLookupError:
                 pass
 
-        # 2. start_ticks=None must NOT signal a live unrelated process; returns held_unknown unless receipt.json exists.
+        # 2. start_ticks=None must NOT signal a live unrelated process; a receipt cannot prove the session is empty.
         d2 = self.root / "null_ticks"
         d2.mkdir()
         innocent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
@@ -1086,7 +1086,7 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(kill_recorded_worker(d2), "held_unknown")
             self.assertIsNone(innocent.poll())  # innocent process untouched!
             publish(d2 / "receipt.json", encoded({"completed": True}))
-            self.assertEqual(kill_recorded_worker(d2), "verified")
+            self.assertEqual(kill_recorded_worker(d2), "held_unknown")
             self.assertIsNone(innocent.poll())
         finally:
             innocent.kill()
