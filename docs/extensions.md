@@ -41,7 +41,7 @@ metrics = {
 
 注册 `LocalAdapter(state_root, __file__)` 后，插件实现只读的 `probe(slot)` 和在工作进程中运行的 `exercise(operation)`。探测返回目标身份、产物摘要、能力和公开事实。负载返回布尔值 `completed`、指标列表 `metrics`，以及必要的检查、原因和启动身份。准备和正式观察分别计时。可选的 `calibrate(slot)` 在正式观察前验证测量条件。
 
-涉及持久设备设置时，实现 `prepare(slot, *, checkpoint)` 和 `restore(slot, applied)`。每次外部写入前同步登记原值和拟写值。恢复时核实当前值，逆序逐项还原并读回。发现第三方改写时保留现场值。旧式 `prepare(slot)` 只能在返回后登记前值，无法保证写入过程中断后的自动恢复。[逐项写入与还原示例](modules/local.md#外部设置的写前登记)
+本地插件可省略预设钩子。需要预设时统一实现 `prepare(slot, *, checkpoint)`，成功后返回 `None`。加载插件时会检查签名。涉及持久设置时，每次写入前必须同步调用 `checkpoint` 登记原值和拟写值，并实现 `restore(slot, applied)` 逐项还原和读回。发现第三方改写时保留现场值。[逐项写入与还原示例](modules/local.md#外部设置的写前登记)
 
 本地后端将环境变量和设置前值存入私有文件。工作进程只继承基础环境和预设修改的变量。如果负载还需要控制进程的其他变量，注册时用 `LocalAdapter(state_root, __file__, worker_env_keys=["BENCH_DATA"])` 显式指定。插件需要自行保证公开事实、检查值、标准输出、标准错误和原始日志不含凭据。框架无法识别任意业务字段内的私密文本。[本地后端](modules/local.md)说明了文件权限、进程监督和恢复责任。
 

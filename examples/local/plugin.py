@@ -1,8 +1,8 @@
 """用一个确定的字节串演示本地五阶段适配器的完整扩展接口。
 
 两个变体共用逻辑目标、Profile 和产物，正式指标是 PAYLOAD 的字节数。
-Profile 同时演示硬约束（required）与软约束（best_effort），并提供 prepare 与 restore
-闭环，确保测试结束后环境变量与状态文件被还原。
+Profile 同时演示硬约束（required）与软约束（best_effort）。
+本例只修改进程环境，由本地适配器自动保存和还原。
 """
 import hashlib
 import os
@@ -10,7 +10,7 @@ import os
 from xhyper_bench.local import LocalAdapter
 
 EXTENSION_NAME = "xhyper-bench-local-fixture"
-EXTENSION_VERSION = "1.0.0"
+EXTENSION_VERSION = "2.0.0"
 
 PAYLOAD = b"xhyper-bench fixture\n"
 
@@ -81,18 +81,10 @@ def probe(slot):
     }
 
 
-def prepare(slot):
-    """进程环境由本地适配器自动还原。示例只登记该设置的归属。"""
+def prepare(slot, *, checkpoint):
+    """只修改进程环境。写入持久设备设置时才需调用 checkpoint。"""
     settings = slot["profiles"]["host"]["settings"]
-    mode = settings["host.mode"]["value"]
-    os.environ["XHYPER_FIXTURE_MODE"] = mode
-    return {"host.mode": {"owner": "environment"}}
-
-
-def restore(slot, applied):
-    """环境由适配器核验。遇到其他设置时要求对应插件提供专门的恢复器。"""
-    verified = applied == {"host.mode": {"owner": "environment"}}
-    return {"cleanup_state": "verified" if verified else "held_unknown", "checks": []}
+    os.environ["XHYPER_FIXTURE_MODE"] = settings["host.mode"]["value"]
 
 
 def calibrate(slot):

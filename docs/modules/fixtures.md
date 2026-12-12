@@ -13,10 +13,9 @@ uv run --locked python -W error -m unittest discover -s tests
 | 钩子 | 从哪里取值 | 如何观察结果 |
 | --- | --- | --- |
 | `probe` | 读取主机名及 `XHYPER_FIXTURE_MODE`、`XHYPER_FIXTURE_TUNING` 中约定的枚举值，其他值记为未知。计算常量 `PAYLOAD` 的 SHA-256。 | `inspect` 或执行前检查可看到目标 ID、产物身份和环境事实。 |
-| `prepare` | 在控制端 `apply_preset` 内读取冻结计划格中 host 角色的 `host.mode` 设置，写入进程环境变量并将该设置登记为环境变量。 | 适配器自动保存私有环境记录。写入外部设备的插件应改用[逐项写前登记](local.md#外部设置的写前登记)。 |
+| `prepare(slot, *, checkpoint)` | 读取冻结计划格的 `host.mode` 并设置进程环境变量。 | 适配器自动保存并还原进程环境。示例不写持久设置，无需额外调用 `checkpoint` 或实现 `restore`。 |
 | `calibrate` | 在临时目录（`TemporaryDirectory`）写入并读回 `smoke.bin`，随即清理临时目录。 | 在正式测量前记录 `host.io_smoke` 的布尔值和状态。 |
 | `exercise` | 在独立进程组的工作子进程中计算固定字节串长度（按参数 `repeat` 乘以次数，默认 21 字节）。 | 每格获得 `payload.bytes = 21 B` 点观测和一行标准输出，A/A 配对的差值为零。 |
-| `restore` | 核对 `applied` 中只含由适配器自动恢复的环境设置。 | 遇到未识别的设备设置时保留资源。环境检查由适配器独立记录。 |
 
 文件读写用于校准，正式测量的是常量字节数。改用其他插件后，应重新生成计划。[插件清单与升级](core.md#重载与漂移) · [扩展开发指南](../extensions.md)
 
@@ -54,6 +53,6 @@ uv run --locked python -W error -m unittest discover -s tests
 
 ## `tests.test_local`
 
-[本地恢复测试](../../tests/test_local.py) 使用临时文件作为设备，分别在有、无写前记录时让准备进程硬退出。恢复器必须根据首个前值恢复，或继续保留占用。测试还检查目标变更、私有记录摘要不符、缺少回读和无效恢复确认。
+[本地恢复测试](../../tests/test_local.py) 用临时文件模拟设备，验证不合规的预设签名会在执行前被拒绝，事后返回的字典无法覆盖写前记录。测试让准备进程在写入后硬退出，恢复器必须按首个前值还原或继续保留占用。测试还检查目标变更、私有记录摘要不符、缺少回读和无效恢复确认。[逐项写前登记](local.md#外部设置的写前登记)
 
 工作进程测试覆盖启动身份不可读、存在回执但缺少可信刻度、同会话后代另建进程组以及直接子进程停止超时。停止未确认时，另一个计划仍须等待原目标。[本地后端设计](local.md)

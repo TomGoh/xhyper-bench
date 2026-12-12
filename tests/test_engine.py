@@ -1276,7 +1276,7 @@ class EngineTests(unittest.TestCase):
             "import os, time\n"
             "def probe(slot):\n"
             "    return {'actual_target_id': slot['target_id'], 'artifact_sha256': 'a'*64, 'facts': {}, 'capabilities': []}\n"
-            "def prepare(slot):\n"
+            "def prepare(slot, *, checkpoint):\n"
             "    os.environ['XHYPER_NESTED_WAL_TEST'] = 'dirty_val'\n"
             "    time.sleep(5)\n"
             "def restore(slot, applied):\n"

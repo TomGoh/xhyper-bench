@@ -9,7 +9,7 @@ from ..adapters import call_with_timeout, pause_stage_timeout
 from ..extensions import load_extension
 from ..files import digest, encoded, mkdir_durable, publish, read_json
 from ..measurements import OPERATION_FIELDS, SLOT_FIELDS, validate_slot_owner
-from .presets import PresetJournal, restore_environment, restore_settings
+from .presets import PresetJournal, restore_environment, restore_settings, validate_prepare
 from .supervisor import DEFAULT_STOP_S, kill_recorded_worker, run_isolated_case
 
 _UNIT_FIELDS = ("host_boot_id", "guest_instance_id", "actual_artifact_components")
@@ -91,6 +91,8 @@ class LocalAdapter:
 
     def _pin_extension(self, module, sha256):
         """固定注册阶段已通过校验的扩展模块与摘要，避免阶段间重复加载或绕过严格校验。"""
+        if hasattr(module, "prepare"):
+            validate_prepare(module.prepare)
         self._pinned_module = module
         self._pinned_sha = sha256
         self._pinned_manifest = deepcopy(getattr(module, "__xhyper_bench_manifest__", None))

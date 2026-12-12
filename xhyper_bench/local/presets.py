@@ -7,6 +7,18 @@ from ..adapters import call_with_timeout, pause_stage_timeout
 from ..files import digest, encoded, publish, read_json
 
 
+def validate_prepare(fn):
+    """注册时核实预设钩子的调用契约，拒绝把签名错误变成未完成的设备写入。"""
+    try:
+        signature = inspect.signature(fn)
+        signature.bind(object(), checkpoint=object())
+        parameter = signature.parameters["checkpoint"]
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ValueError("expected prepare(slot, *, checkpoint)") from exc
+    if parameter.kind != inspect.Parameter.KEYWORD_ONLY or parameter.default is not inspect.Parameter.empty:
+        raise ValueError("expected prepare(slot, *, checkpoint)")
+
+
 class PresetJournal:
     """每次操作独立登记恢复信息。同步写入私有前值和公开键名后插件才可以动手。"""
 
@@ -16,37 +28,22 @@ class PresetJournal:
         self.state = state
         self.save = save
         self.applied = {}
-        self.checkpoint_keys = set()
         self.active = False
 
-    def _record(self, entries, *, before_write=False):
-        if not isinstance(entries, dict):
-            raise TypeError("prepare must return an applied mapping or None")
-        updated = deepcopy(self.applied)
-        for key, raw in entries.items():
+    def _record(self, entries):
+        if not isinstance(entries, dict) or not entries:
+            raise ValueError("checkpoint requires a nonempty applied mapping")
+        updated = self.applied.copy()
+        for key, entry in entries.items():
             if not isinstance(key, str) or not key:
                 raise ValueError("invalid preset key")
-            entry = deepcopy(raw)
-            if before_write and (not isinstance(entry, dict) or not {"previous", "applied"} <= entry.keys()):
+            if not isinstance(entry, dict) or not {"previous", "applied"} <= entry.keys():
                 raise ValueError("checkpoint requires previous and applied values")
+            change = deepcopy(entry)
             if key in updated:
-                first = updated[key]
-                if not isinstance(entry, dict) or not isinstance(first, dict):
-                    raise ValueError("conflicting preset records")
-                entry = {**first, **entry}
-                if "previous" in first:
-                    entry["previous"] = first["previous"]
-            updated[key] = entry
-        if not updated:
-            return
-        if before_write:
-            self.checkpoint_keys.update(entries)
-        data = encoded({
-            "operation_id": self.operation_id,
-            "applied": updated,
-            "checkpoint_keys": sorted(self.checkpoint_keys),
-        })
-        # publish 通过 NamedTemporaryFile 以 0600 建立文件并同步文件及目录。
+                change = {**updated[key], **change, "previous": updated[key]["previous"]}
+            updated[key] = change
+        data = encoded({"operation_id": self.operation_id, "applied": updated})
         publish(self.directory / "private_preset.json", data, replace=True)
         self.applied = updated
         self.state["private_preset_sha256"] = digest(data)
@@ -54,28 +51,23 @@ class PresetJournal:
 
     def checkpoint(self, patch):
         """prepare 调用者必须先同步登记每项前值和拟写值，再改变外部设置。"""
-        if not self.active or not isinstance(patch, dict) or set(patch) != {"applied"} or not patch["applied"]:
+        if not self.active or not isinstance(patch, dict) or set(patch) != {"applied"}:
             raise ValueError("expected an active prepare checkpoint with applied entries")
         with pause_stage_timeout():
-            self._record(patch["applied"], before_write=True)
+            self._record(patch["applied"])
             self.save(self.directory, self.state)
 
     def prepare(self, fn, slot, remaining):
-        """先记录进入标志。旧 prepare(slot) 返回的字典也只保存在本地。"""
+        """进入钩子前记录状态。所有持久设置只通过同步 checkpoint 登记。"""
         self.state.update(prepare_entered=True, prepare_completed=False)
         self.save(self.directory, self.state)
         before_env = dict(os.environ)
         try:
-            params = inspect.signature(fn).parameters
-            accepts = "checkpoint" in params or any(p.kind == p.VAR_KEYWORD for p in params.values())
-            kwargs = {"checkpoint": self.checkpoint} if accepts else {}
             self.active = True
-            result = call_with_timeout(remaining(), fn, deepcopy(slot), **kwargs)
-            self.active = False
-            with pause_stage_timeout():
-                if result is not None:
-                    self._record(result)
-                self.state["prepare_completed"] = True
+            result = call_with_timeout(remaining(), fn, deepcopy(slot), checkpoint=self.checkpoint)
+            if result is not None:
+                raise ValueError("prepare must register changes via checkpoint and return None")
+            self.state["prepare_completed"] = True
         finally:
             self.active = False
             with pause_stage_timeout():
@@ -138,22 +130,21 @@ def _load_applied(directory, operation, state):
     expected = state.get("private_preset_sha256")
     path = directory / "private_preset.json"
     if not expected:
-        if path.exists():
-            raise ValueError("uncommitted private restore record")
-        # 兼容旧账本中直接登记的前值。
-        return deepcopy(recorded), set()
+        if recorded or path.exists():
+            raise ValueError("missing private restore checkpoint")
+        return {}
     journal = read_json(path)
     if (digest(encoded(journal)) != expected or journal["operation_id"] != operation["operation_id"]
             or journal["applied"].keys() != recorded.keys()):
         raise ValueError("private restore record differs from checkpoint")
-    return journal["applied"], set(journal["checkpoint_keys"])
+    return journal["applied"]
 
 
 def restore_settings(directory, operation, state, restore):
     """验证设备恢复证明。工作进程退出和环境还原均不能替代设备的独立回读。"""
     incomplete = state.get("prepare_entered") and not state.get("prepare_completed")
     try:
-        applied, required = _load_applied(directory, operation, state)
+        applied = _load_applied(directory, operation, state)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "held_unknown", []
     if not callable(restore):
@@ -177,6 +168,6 @@ def restore_settings(directory, operation, state, restore):
            for row in checks):
         return "held_unknown", checks
     verified = {row["key"] for row in checks}
-    if (incomplete and not verified) or any(f"restore.{key}" not in verified for key in required):
+    if (incomplete and not verified) or any(f"restore.{key}" not in verified for key in applied):
         return "held_unknown", checks
     return "verified", checks

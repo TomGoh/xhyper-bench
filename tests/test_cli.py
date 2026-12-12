@@ -172,7 +172,7 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(strict_run.returncode, 0)
         self.assertIn("extension changed", strict_run.stderr)
         # Incompatible major version is always refused.
-        self.plugin.write_text(original.decode().replace('EXTENSION_VERSION = "1.0.0"', 'EXTENSION_VERSION = "2.0.0"'))
+        self.plugin.write_text(original.decode().replace('EXTENSION_VERSION = "2.0.0"', 'EXTENSION_VERSION = "3.0.0"'))
         self.assertIn("incompatible extension major version", self.call("run", self.frozen, ok=False))
         # Default mode allows minor/comment drift, records audit event, and still catches wrong artifact.
         self.plugin.write_bytes(original + b"\n# harmless comment edit\n")
@@ -194,6 +194,41 @@ class CliTests(unittest.TestCase):
         with self.plugin.open("a") as dst:
             dst.write("\n" + hook)
 
+    def add_device_preset(self):
+        """给环境变量示例附加一项受检查点保护的文件设置。"""
+        path = self.root / "device_mode"
+        path.write_text("default")
+        self.add_hook(f"""
+from pathlib import Path
+device_mode = Path({str(path)!r})
+prepare_env = prepare
+
+def prepare(slot, *, checkpoint):
+    prepare_env(slot, checkpoint=checkpoint)
+    checkpoint(dict(applied=dict(hw=dict(previous=device_mode.read_text(), applied="test"))))
+    device_mode.write_text("test")
+
+def restore(slot, applied):
+    previous = applied["hw"]["previous"]
+    if device_mode.read_text() == applied["hw"]["applied"]:
+        device_mode.write_text(previous)
+    check = dict(key="restore.hw", status="verified", value=device_mode.read_text() == previous)
+    return dict(cleanup_state="verified", checks=[check])
+""")
+
+    def test_prepare_signature_is_checked_before_planning(self):
+        marker = self.root / "prepared"
+        self.add_hook(f"""
+def prepare(slot):
+    open({str(marker)!r}, "w").close()
+""")
+        error = self.call("plan", EXAMPLE / "plan.json", "--inventory", EXAMPLE / "inventory.json",
+                          "--out", self.frozen, ok=False)
+        self.assertIn("prepare(slot, *, checkpoint)", error)
+        self.assertFalse(self.frozen.exists())
+        self.assertFalse(self.state.exists())
+        self.assertFalse(marker.exists())
+
     def test_calibration_mismatch_is_recorded_without_filtering_measurements(self):
         """让校准钩子主动报告条件冲突，确认原始 21 字节仍留在已完成结果中，报告标明其不具备比较资格。"""
         self.add_hook("def calibrate(slot):\n    return [{'key':'host.io_smoke', 'value':False,"
@@ -208,8 +243,8 @@ class CliTests(unittest.TestCase):
 
     def test_timeout_separate_from_setup(self):
         """让准备阶段持续超过用例的一秒时限，检查准备完成后的短用例仍能完成，验证两个时段独立计时。"""
-        self.add_hook("import time\nbase_prepare = prepare\ndef prepare(slot):\n"
-                      "    time.sleep(1.1)\n    base_prepare(slot)\n")
+        self.add_hook("import time\nbase_prepare = prepare\ndef prepare(slot, *, checkpoint):\n"
+                      "    time.sleep(1.1)\n    base_prepare(slot, checkpoint=checkpoint)\n")
         self.plan(timeout=1)
         self.assertEqual(self.call("run", self.frozen)["slots"], {"completed": 1})
 
@@ -232,17 +267,17 @@ class CliTests(unittest.TestCase):
             f"PRESET = Path({str(preset_file)!r})\n"
             f"CALLS = Path({str(calls)!r})\n"
             "orig_prepare = prepare\n"
-            "def prepare(slot):\n"
-            "    applied = orig_prepare(slot)\n"
+            "def prepare(slot, *, checkpoint):\n"
+            "    orig_prepare(slot, checkpoint=checkpoint)\n"
             "    prev = PRESET.read_text()\n"
+            "    checkpoint({'applied': {'device.setting': {'previous': prev, 'applied': 'tuned_val'}}})\n"
             "    PRESET.write_text('tuned_val')\n"
-            "    applied['device.setting'] = {'previous': prev, 'applied': 'tuned_val'}\n"
-            "    return applied\n"
             "def restore(slot, applied):\n"
             "    info = applied.get('device.setting')\n"
             "    if info:\n"
             "        PRESET.write_text(info['previous'])\n"
-            "    return {'cleanup_state': 'verified', 'checks': []}\n"
+            "    return dict(cleanup_state='verified', checks=[dict(key='restore.device.setting',\n"
+            "                value=PRESET.read_text() == info['previous'], status='verified')])\n"
             "orig_exercise = exercise\n"
             "def exercise(op):\n"
             "    with CALLS.open('a') as f: f.write(op['slot']['slot_id'] + '\\n')\n"
@@ -305,16 +340,18 @@ class CliTests(unittest.TestCase):
 
     def test_local_adapter_delayed_cleanup_recovery_and_third_party_env_partial(self):
         """LocalAdapter 首轮清理返回 held_unknown 后 resume 须无证据冲突完成，第三方改写环境变量须标 partial。"""
+        self.add_device_preset()
         marker = self.root / "restore_calls"
         self.add_hook(
             "from pathlib import Path\n"
             f"MARKER = Path({str(marker)!r})\n"
+            "restore_device = restore\n"
             "def restore(slot, applied):\n"
             "    n = int(MARKER.read_text()) if MARKER.exists() else 0\n"
             "    MARKER.write_text(str(n + 1))\n"
             "    if n == 0:\n"
             "        return {'cleanup_state': 'held_unknown', 'checks': []}\n"
-            "    return {'cleanup_state': 'verified', 'checks': [{'key': 'restore.ok', 'value': True, 'status': 'verified'}]}\n"
+            "    return restore_device(slot, applied)\n"
         )
         self.plan()
         first = self.call("run", self.frozen)
@@ -330,6 +367,7 @@ class CliTests(unittest.TestCase):
         self.frozen = self.root / "frozen_partial.json"
         self.out = self.root / "export_partial"
         self.plugin.write_bytes((EXAMPLE / "plugin.py").read_bytes())
+        self.add_device_preset()
         env_after = self.root / "env_after"
         self.add_hook(
             "import os\nfrom pathlib import Path\n"
@@ -359,19 +397,19 @@ class CliTests(unittest.TestCase):
             f"PF = Path({str(preset_file)!r})\n"
             f"EC = Path({str(env_check)!r})\n"
             "orig_prepare = prepare\n"
-            "def prepare(slot):\n"
-            "    applied = orig_prepare(slot)\n"
+            "def prepare(slot, *, checkpoint):\n"
+            "    orig_prepare(slot, checkpoint=checkpoint)\n"
             "    prev = PF.read_text()\n"
+            "    checkpoint({'applied': {'file': {'previous': prev, 'applied': 'tuned'}}})\n"
             "    PF.write_text('tuned')\n"
-            "    applied['file'] = {'previous': prev, 'applied': 'tuned'}\n"
-            "    return applied\n"
             "def calibrate(slot):\n"
             "    raise RuntimeError('calibrate boom')\n"
             "def restore(slot, applied):\n"
             "    if 'file' in applied:\n"
             "        PF.write_text(applied['file']['previous'])\n"
             "    EC.write_text(str(os.environ.get('XHYPER_FIXTURE_MODE')))\n"
-            "    return {'cleanup_state': 'verified', 'checks': []}\n"
+            "    return dict(cleanup_state='verified', checks=[dict(key='restore.file',\n"
+            "                value=PF.read_text() == applied['file']['previous'], status='verified')])\n"
         )
         self.plan()
         res = self.call("run", self.frozen)
@@ -387,7 +425,7 @@ class CliTests(unittest.TestCase):
         self.out = self.root / "export_midcrash"
         self.plugin.write_bytes((EXAMPLE / "plugin.py").read_bytes())
         self.add_hook(
-            "def prepare(slot):\n"
+            "def prepare(slot, *, checkpoint):\n"
             "    os.environ['XHYPER_FIXTURE_MODE'] = 'dirty'\n"
             "    raise RuntimeError('prepare crashed midway')\n"
             "def restore(slot, applied):\n"
@@ -407,7 +445,7 @@ class CliTests(unittest.TestCase):
         src += (
             "\nimport time\nfrom pathlib import Path\n"
             f"RFLAG = Path({str(restore_flag)!r})\n"
-            "def prepare(slot):\n    time.sleep(5)\n"
+            "def prepare(slot, *, checkpoint):\n    time.sleep(5)\n"
             "def restore(slot, applied):\n"
             "    if not RFLAG.exists():\n"
             "        RFLAG.write_text('1')\n"
@@ -439,11 +477,10 @@ class CliTests(unittest.TestCase):
         self.add_hook(
             "from pathlib import Path\n"
             "orig_prepare = prepare\n"
-            "def prepare(slot):\n"
-            "    applied = orig_prepare(slot)\n"
+            "def prepare(slot, *, checkpoint):\n"
+            "    orig_prepare(slot, checkpoint=checkpoint)\n"
             f"    p = Path({str(self.plugin)!r})\n"
             "    p.write_text(p.read_text() + '\\n# mid-run tamper\\n')\n"
-            "    return applied\n"
         )
         self.plan()
         res_tamper = self.call("run", self.frozen)
@@ -461,9 +498,9 @@ class CliTests(unittest.TestCase):
             "from pathlib import Path\n"
             "EXTENSION_DEPENDENCIES = ['helper.py']\n"
             "original_prepare = prepare\n"
-            "def prepare(slot):\n"
+            "def prepare(slot, *, checkpoint):\n"
             f"    Path({str(helper)!r}).write_text('VERSION = 2')\n"
-            "    return original_prepare(slot)\n"
+            "    return original_prepare(slot, checkpoint=checkpoint)\n"
             "def exercise(op):\n"
             f"    Path({str(started)!r}).touch()\n"
             "    return dict(completed=True, metrics=[])\n"
@@ -521,11 +558,11 @@ class CliTests(unittest.TestCase):
         self.assertEqual(seen_inv.read_text().splitlines(), ["present", "present", "present", "present"])
 
         # Removing EXTENSION_VERSION or changing EXTENSION_NAME must be rejected.
-        self.plugin.write_text(src.replace('EXTENSION_VERSION = "1.0.0"', 'EXTENSION_VERSION = None'))
+        self.plugin.write_text(src.replace('EXTENSION_VERSION = "2.0.0"', 'EXTENSION_VERSION = None'))
         self.assertIn("extension version removed", self.call("inspect", self.frozen, ok=False))
         self.plugin.write_text(src.replace('EXTENSION_NAME = "xhyper-bench-local-fixture"', 'EXTENSION_NAME = "other"'))
         self.assertIn("extension name mismatch", self.call("inspect", self.frozen, ok=False))
-        self.plugin.write_text(src.replace('EXTENSION_VERSION = "1.0.0"', 'EXTENSION_VERSION = "v2.0.0"'))
+        self.plugin.write_text(src.replace('EXTENSION_VERSION = "2.0.0"', 'EXTENSION_VERSION = "v2.0.0"'))
         self.assertIn("invalid EXTENSION_VERSION", self.call("inspect", self.frozen, ok=False))
 
     def test_wal_before_prepare_hard_exit_restores_or_holds_unknown(self):
@@ -539,14 +576,15 @@ class CliTests(unittest.TestCase):
             f"DEV = Path({str(device_file)!r})\n"
             f"CRASH = Path({str(crash_once)!r})\n"
             "orig_prepare = prepare\n"
-            "def prepare(slot):\n"
+            "def prepare(slot, *, checkpoint):\n"
             "    if not CRASH.exists():\n"
             "        CRASH.write_text('1')\n"
+            "        checkpoint(dict(applied=dict(dev=dict(previous=DEV.read_text(), applied='dirty_device_state'))))\n"
             "        DEV.write_text('dirty_device_state')\n"
             "        os._exit(37)\n"
-            "    return orig_prepare(slot)\n"
+            "    return orig_prepare(slot, checkpoint=checkpoint)\n"
             "def restore(slot, applied):\n"
-            "    DEV.write_text('original_device_state')\n"
+            "    DEV.write_text(applied['dev']['previous'])\n"
             "    return {'cleanup_state': 'verified', 'checks': [{'key': 'restore.dev', 'value': 'restored', 'status': 'verified'}]}\n"
         )
         self.plan()
@@ -574,8 +612,8 @@ class CliTests(unittest.TestCase):
         self.add_hook(
             "import os\nfrom pathlib import Path\n"
             f"DEV2 = Path({str(device_file2)!r})\n"
-            "del restore\n"
-            "def prepare(slot):\n"
+            "def prepare(slot, *, checkpoint):\n"
+            "    checkpoint(dict(applied=dict(dev=dict(previous=DEV2.read_text(), applied='dirty_2'))))\n"
             "    DEV2.write_text('dirty_2')\n"
             "    os._exit(37)\n"
         )
@@ -604,6 +642,7 @@ class CliTests(unittest.TestCase):
                     self.assertNotIn('"env_changes"', text, f"env_changes leaked in {path}")
 
         # Case 1: clean env restore + worker receives env_overrides from 0o600 private_env.json.
+        self.add_device_preset()
         env_in_worker = self.root / "env_in_worker"
         env_in_restore = self.root / "env_in_restore"
         self.add_hook(
@@ -611,10 +650,9 @@ class CliTests(unittest.TestCase):
             f"ENV_WORKER = Path({str(env_in_worker)!r})\n"
             f"ENV_RESTORE = Path({str(env_in_restore)!r})\n"
             "orig_prepare = prepare\n"
-            "def prepare(slot):\n"
-            "    applied = orig_prepare(slot)\n"
+            "def prepare(slot, *, checkpoint):\n"
+            "    orig_prepare(slot, checkpoint=checkpoint)\n"
             "    os.environ['BENCH_FAKE_KEY'] = 'SYNTHETIC_NEW_VALUE'\n"
-            "    return applied\n"
             "orig_exercise = exercise\n"
             "def exercise(op):\n"
             "    ENV_WORKER.write_text(os.environ.get('BENCH_FAKE_KEY', ''))\n"
@@ -653,14 +691,14 @@ class CliTests(unittest.TestCase):
                         "--plugin", str(self.plugin)]
         env_after_third = self.root / "env_after_third"
         self.plugin.write_bytes((EXAMPLE / "plugin.py").read_bytes())
+        self.add_device_preset()
         self.add_hook(
             "import os\nfrom pathlib import Path\n"
             f"ENV_THIRD = Path({str(env_after_third)!r})\n"
             "orig_prepare = prepare\n"
-            "def prepare(slot):\n"
-            "    applied = orig_prepare(slot)\n"
+            "def prepare(slot, *, checkpoint):\n"
+            "    orig_prepare(slot, checkpoint=checkpoint)\n"
             "    os.environ['BENCH_FAKE_KEY'] = 'SYNTHETIC_NEW_VALUE'\n"
-            "    return applied\n"
             "orig_cal = calibrate\n"
             "def calibrate(slot):\n"
             "    os.environ['BENCH_FAKE_KEY'] = 'SYNTHETIC_THIRD_VALUE'\n"
@@ -687,6 +725,7 @@ class CliTests(unittest.TestCase):
     def test_nonempty_applied_without_restore_hook_and_failed_restore_check(self):
         """非空 applied 缺少 restore 钩子时须返回 held_unknown；restore 检查行含 fail/mismatch 时不得返回 verified。"""
         # Subcase A: non-empty applied with no restore hook -> held_unknown even though worker exited cleanly.
+        self.add_device_preset()
         self.add_hook("del restore\n")
         self.plan()
         ran = self.call("run", self.frozen)
@@ -702,6 +741,7 @@ class CliTests(unittest.TestCase):
         self.command = [sys.executable, "-m", "xhyper_bench", "--state-root", str(self.state),
                         "--plugin", str(self.plugin)]
         self.plugin.write_bytes((EXAMPLE / "plugin.py").read_bytes())
+        self.add_device_preset()
         self.add_hook(
             "def restore(slot, applied):\n"
             "    return {'cleanup_state': 'verified', 'checks': [{'key': 'restore.hw', 'value': False, 'status': 'fail'}]}\n"

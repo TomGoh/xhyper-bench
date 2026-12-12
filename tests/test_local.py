@@ -71,9 +71,9 @@ def exercise(op):
         self.assertEqual(snapshot["state"], "draining")
         self.assertEqual(self.engine.run(self._plan(), {"test": Scripted(None)})["attempts"], [])
 
-    def test_legacy_hard_exit_requires_independent_proof(self):
+    def test_unregistered_write_cannot_be_confirmed_by_empty_proof(self):
         self.extend("""
-def prepare(slot):
+def prepare(slot, *, checkpoint):
     device.write_text("private-after")
     os._exit(37)
 
@@ -150,7 +150,7 @@ def restore(slot, applied):
 
     def test_checkpoint_requires_all_readbacks(self):
         self.extend("""
-def prepare(slot, checkpoint):
+def prepare(slot, *, checkpoint):
     checkpoint({"applied": {k: {"previous": 0, "applied": 1} for k in ["a", "b"]}})
 
 def restore(slot, applied):
@@ -166,9 +166,9 @@ def restore(slot, applied):
                 self.engine = Engine(self.state)
                 self.plan = self._plan()
                 self.extend(f"""
-def prepare(slot):
+def prepare(slot, *, checkpoint):
+    checkpoint(dict(applied=dict(device=dict(previous=device.read_text(), applied="private-after"))))
     device.write_text("private-after")
-    return dict(device=dict(previous="private-before", applied="private-after"))
 
 def restore(slot, applied):
     return {response!r}
@@ -244,3 +244,46 @@ def exercise(op):
 """)
         self.assert_held(self.run_plan())
         self.assertEqual(self.resume()["state"], "closed")
+
+    def test_prepare_requires_explicit_keyword_only_checkpoint(self):
+        for signature in ("slot", "slot, **kwargs", "slot, checkpoint", "slot, *, checkpoint=None"):
+            with self.subTest(signature=signature):
+                self.extend(f"""
+def prepare({signature}):
+    device.write_text("must not run")
+""")
+                with self.assertRaisesRegex(ValueError, "checkpoint"):
+                    self.adapters()["test"].probe(self.plan["slots"][0])
+                self.assertEqual(self.device.read_text(), "private-before")
+
+    def test_prepare_return_cannot_replace_write_ahead_registration(self):
+        self.extend("""
+def prepare(slot, *, checkpoint):
+    return dict(device=dict(previous="private-before", applied="private-after"))
+""")
+        s = self.run_plan()
+        self.assert_held(s)
+        self.assertEqual(s["attempts"][0]["reason_code"], "apply_preset_error")
+        self.assertFalse(self.called.exists())
+        self.assertFalse(list(self.state.rglob("private_preset.json")))
+        self.assertNotIn("private-", json.dumps(s))
+
+    def test_prepare_return_cannot_change_registered_restore_values(self):
+        self.extend("""
+def prepare(slot, *, checkpoint):
+    checkpoint(dict(applied=dict(device=dict(previous=device.read_text(), applied="private-after"))))
+    device.write_text("private-after")
+    return dict(device=dict(previous="wrong", applied="wrong"))
+
+def restore(slot, applied):
+    info = applied["device"]
+    if device.read_text() == info["applied"]:
+        device.write_text(info["previous"])
+    return dict(cleanup_state="verified",
+                checks=[dict(key="restore.device", status="verified", value=device.read_text() == info["previous"])])
+""")
+        s = self.run_plan()
+        self.assertEqual(s["attempts"][0]["reason_code"], "apply_preset_error")
+        self.assertEqual(s["attempts"][0]["cleanup_state"], "verified")
+        self.assertEqual(self.device.read_text(), "private-before")
+        self.assertFalse(self.called.exists())
