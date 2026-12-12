@@ -4,12 +4,15 @@
 """
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples/local"
 
@@ -159,14 +162,24 @@ class CliTests(unittest.TestCase):
         self.assertFalse(self.state.exists())
 
     def test_wrong_artifact_and_extension_drift(self):
-        """先修改插件字节检查扩展固定机制，再还原文件并核验不符的产物摘要被记录为未启动且没有指标。"""
+        """默认允许扩展小改动并写入漂移审计事件，--strict-plugins 与主版本不兼容则拒绝；不符产物仍记未启动。"""
         self.plan(sha="0" * 64)
         original = self.plugin.read_bytes()
-        self.plugin.write_bytes(original + b"\n")
-        self.assertIn("extension changed", self.call("run", self.frozen, ok=False))
-        self.plugin.write_bytes(original)
+        self.plugin.write_bytes(original + b"\n# harmless comment edit\n")
+        # Strict mode refuses byte drift.
+        strict_cmd = [*self.command, "--strict-plugins", "run", str(self.frozen)]
+        strict_run = subprocess.run(strict_cmd, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(strict_run.returncode, 0)
+        self.assertIn("extension changed", strict_run.stderr)
+        # Incompatible major version is always refused.
+        self.plugin.write_text(original.decode().replace('EXTENSION_VERSION = "1.0.0"', 'EXTENSION_VERSION = "2.0.0"'))
+        self.assertIn("incompatible extension major version", self.call("run", self.frozen, ok=False))
+        # Default mode allows minor/comment drift, records audit event, and still catches wrong artifact.
+        self.plugin.write_bytes(original + b"\n# harmless comment edit\n")
         self.assertEqual(self.call("run", self.frozen)["slots"], {"exhausted": 1})
         attempt, = self.export()
+        events = [json.loads(line) for line in (self.out / "events.jsonl").read_text().splitlines()]
+        self.assertIn("extension_drift", [e["kind"] for e in events])
         self.assertEqual(attempt["start_state"], "not_started")
         self.assertEqual(attempt["reason_code"], "preflight_mismatch")
         self.assertEqual(attempt["actual_artifact_sha256"], hashlib.sha256(b"xhyper-bench fixture\n").hexdigest())
@@ -210,26 +223,502 @@ class CliTests(unittest.TestCase):
         self.assertFalse(attempt["completed"])
 
     def test_resume_after_controller_killed(self):
-        """等工作进程记录调用后终止控制端，再放行接收端生成回执，确认恢复只登记一次尝试且负载只执行一次。"""
+        """控制端在第一格运行中途被强制终止，resume 在 Slot 边界终止残留子进程、还原预设文件并继续完成第二格。"""
+        preset_file = self.root / "device_setting.txt"
+        preset_file.write_text("default_val")
         calls = self.root / "calls"
-        release = self.root / "release"
-        self.add_hook("import time\nfrom pathlib import Path\noriginal = exercise\ndef exercise(op):\n"
-                      f"    with Path({str(calls)!r}).open('a') as f: f.write('call\\n')\n"
-                      f"    while not Path({str(release)!r}).exists(): time.sleep(.01)\n"
-                      "    return original(op)\n")
-        self.plan()
+        self.add_hook(
+            "import time\nfrom pathlib import Path\n"
+            f"PRESET = Path({str(preset_file)!r})\n"
+            f"CALLS = Path({str(calls)!r})\n"
+            "orig_prepare = prepare\n"
+            "def prepare(slot):\n"
+            "    applied = orig_prepare(slot)\n"
+            "    prev = PRESET.read_text()\n"
+            "    PRESET.write_text('tuned_val')\n"
+            "    applied['device.setting'] = {'previous': prev, 'applied': 'tuned_val'}\n"
+            "    return applied\n"
+            "def restore(slot, applied):\n"
+            "    info = applied.get('device.setting')\n"
+            "    if info:\n"
+            "        PRESET.write_text(info['previous'])\n"
+            "    return {'cleanup_state': 'verified', 'checks': []}\n"
+            "orig_exercise = exercise\n"
+            "def exercise(op):\n"
+            "    with CALLS.open('a') as f: f.write(op['slot']['slot_id'] + '\\n')\n"
+            "    if op['slot']['slot_id'] == 's000001':\n"
+            "        time.sleep(30)\n"
+            "    return orig_exercise(op)\n"
+        )
+        self.plan(single=False)
         with subprocess.Popen([*self.command, "run", self.frozen], stdout=subprocess.PIPE) as controller:
             try:
                 self.wait_for(calls.exists)
+                self.assertEqual(preset_file.read_text(), "tuned_val")
             finally:
                 controller.kill()
                 controller.communicate(timeout=5)
-                release.touch()
-        self.wait_for(lambda: list((self.state / "receivers").glob("*/receipt.json")))
         result = self.call("resume", self.pid)
-        self.assertEqual(result["slots"], {"completed": 1})
-        self.assertEqual(result["attempts"], 1)
-        self.assertEqual(calls.read_text(), "call\n")
+        self.assertEqual(result["state"], "closed")
+        self.assertEqual(result["slots"], {"exhausted": 1, "completed": 3})
+        self.assertEqual(preset_file.read_text(), "default_val")
+        attempts = self.export()
+        self.assertEqual(attempts[0]["observation_end"], "interrupted")
+        self.assertFalse(attempts[0]["completed"])
+        self.assertEqual(attempts[0]["cleanup_state"], "verified")
+
+    def test_best_effort_degraded_parameterized_instances_and_trend_cli(self):
+        """验证 best_effort 软预设降级不中断执行、同用例多参数实例化以及 trend Markdown 命令行输出。"""
+        self.add_hook(
+            "orig_probe = probe\n"
+            "def probe(slot):\n"
+            "    res = orig_probe(slot)\n"
+            "    res['facts']['host.tuning'] = 'fallback'\n"
+            "    return res\n"
+        )
+        author = json.loads((EXAMPLE / "plan.json").read_text())
+        del author["suite"]
+        author["variants"] = {"one": author["variants"]["reference"]}
+        author["blocks"] = [{"block_id": "b1", "variant_order": ["one"]}]
+        author["cases"] = [
+            {"instance_id": "read-x1", "case_id": "fixture.read", "case_version": 1, "parameters": {"repeat": 1}},
+            {"instance_id": "read-x2", "case_id": "fixture.read", "case_version": 1, "parameters": {"repeat": 2}},
+        ]
+        inventory = json.loads((EXAMPLE / "inventory.json").read_text())
+        (self.root / "author.json").write_text(json.dumps(author))
+        (self.root / "inv.json").write_text(json.dumps(inventory))
+        self.pid = self.call("plan", self.root / "author.json", "--inventory", self.root / "inv.json",
+                             "--out", self.frozen)["plan_id"]
+        self.assertEqual(self.call("run", self.frozen)["slots"], {"completed": 2})
+        self.export()
+        rep = self.call("report", self.out)["plans"][0]
+        self.assertEqual([o["instance_id"] for o in rep["observations"]], ["read-x1", "read-x2"])
+        self.assertEqual([o["value"] for o in rep["observations"]], [21, 42])
+        self.assertTrue(all(o["eligibility"] == "eligible" for o in rep["observations"]))
+        md_run = subprocess.run(
+            [*self.command, "trend", str(self.out), "--format", "markdown"],
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(md_run.returncode, 0, md_run.stderr)
+        self.assertIn("read-x1 / payload.bytes", md_run.stdout)
+        self.assertIn("read-x2 / payload.bytes", md_run.stdout)
+
+    def test_local_adapter_delayed_cleanup_recovery_and_third_party_env_partial(self):
+        """LocalAdapter 首轮清理返回 held_unknown 后 resume 须无证据冲突完成，第三方改写环境变量须标 partial。"""
+        marker = self.root / "restore_calls"
+        self.add_hook(
+            "from pathlib import Path\n"
+            f"MARKER = Path({str(marker)!r})\n"
+            "def restore(slot, applied):\n"
+            "    n = int(MARKER.read_text()) if MARKER.exists() else 0\n"
+            "    MARKER.write_text(str(n + 1))\n"
+            "    if n == 0:\n"
+            "        return {'cleanup_state': 'held_unknown', 'checks': []}\n"
+            "    return {'cleanup_state': 'verified', 'checks': [{'key': 'restore.ok', 'value': True, 'status': 'verified'}]}\n"
+        )
+        self.plan()
+        first = self.call("run", self.frozen)
+        self.assertEqual(first["state"], "draining")
+        self.assertEqual(first["slots"], {"held_unknown": 1})
+        resumed = self.call("resume", self.pid)
+        self.assertEqual(resumed["state"], "closed")
+        self.assertEqual(resumed["slots"], {"completed": 1})
+        attempt, = self.export()
+        self.assertEqual(attempt["cleanup_state"], "verified")
+
+        # Separate plan: third-party modifies applied env var inside calibrate -> cleanup_state=partial without overwriting.
+        self.frozen = self.root / "frozen_partial.json"
+        self.out = self.root / "export_partial"
+        self.plugin.write_bytes((EXAMPLE / "plugin.py").read_bytes())
+        env_after = self.root / "env_after"
+        self.add_hook(
+            "import os\nfrom pathlib import Path\n"
+            f"ENV_AFTER = Path({str(env_after)!r})\n"
+            "orig_cal = calibrate\n"
+            "def calibrate(slot):\n"
+            "    os.environ['XHYPER_FIXTURE_MODE'] = 'third_party'\n"
+            "    return orig_cal(slot)\n"
+            "orig_restore = restore\n"
+            "def restore(slot, applied):\n"
+            "    ENV_AFTER.write_text(os.environ.get('XHYPER_FIXTURE_MODE', ''))\n"
+            "    return orig_restore(slot, applied)\n"
+        )
+        self.plan()
+        self.assertEqual(self.call("run", self.frozen)["slots"], {"completed": 1})
+        attempt2, = self.export()
+        self.assertEqual(attempt2["cleanup_state"], "partial")
+        self.assertEqual(env_after.read_text(), "third_party")
+
+    def test_local_adapter_apply_preset_exception_restores_env_and_file_without_leak(self):
+        """prepare 后 calibrate 抛异常时 WAL 须还原环境与文件；prepare 中途崩溃无 restore 确认则保持 held_unknown。"""
+        preset_file = self.root / "tuned.cfg"
+        preset_file.write_text("orig")
+        env_check = self.root / "env_check"
+        self.add_hook(
+            "import os\nfrom pathlib import Path\n"
+            f"PF = Path({str(preset_file)!r})\n"
+            f"EC = Path({str(env_check)!r})\n"
+            "orig_prepare = prepare\n"
+            "def prepare(slot):\n"
+            "    applied = orig_prepare(slot)\n"
+            "    prev = PF.read_text()\n"
+            "    PF.write_text('tuned')\n"
+            "    applied['file'] = {'previous': prev, 'applied': 'tuned'}\n"
+            "    return applied\n"
+            "def calibrate(slot):\n"
+            "    raise RuntimeError('calibrate boom')\n"
+            "def restore(slot, applied):\n"
+            "    if 'file' in applied:\n"
+            "        PF.write_text(applied['file']['previous'])\n"
+            "    EC.write_text(str(os.environ.get('XHYPER_FIXTURE_MODE')))\n"
+            "    return {'cleanup_state': 'verified', 'checks': []}\n"
+        )
+        self.plan()
+        res = self.call("run", self.frozen)
+        self.assertEqual(res["slots"], {"exhausted": 1})
+        self.assertEqual(preset_file.read_text(), "orig")
+        self.assertEqual(env_check.read_text(), "None")
+        attempt, = self.export()
+        self.assertEqual(attempt["reason_code"], "apply_preset_error")
+        self.assertEqual(attempt["cleanup_state"], "verified")
+
+        # Mid-prepare crash without restore confirmation holds held_unknown (never releases lock as not_needed).
+        self.frozen = self.root / "frozen_midcrash.json"
+        self.out = self.root / "export_midcrash"
+        self.plugin.write_bytes((EXAMPLE / "plugin.py").read_bytes())
+        self.add_hook(
+            "def prepare(slot):\n"
+            "    os.environ['XHYPER_FIXTURE_MODE'] = 'dirty'\n"
+            "    raise RuntimeError('prepare crashed midway')\n"
+            "def restore(slot, applied):\n"
+            "    return {'cleanup_state': 'not_needed', 'checks': []}\n"
+        )
+        self.plan()
+        res2 = self.call("run", self.frozen)
+        self.assertEqual(res2["slots"], {"held_unknown": 1})
+
+    def test_local_adapter_prepare_timeout_and_worker_strict_sha_enforcement(self):
+        """prepare_timeout_s 须真正拦截慢 prepare 且未确认清理保锁/resume 验证后可恢复；中途篡改插件须被 worker 拦截。"""
+        restore_flag = self.root / "restore_verify"
+        src = (EXAMPLE / "plugin.py").read_text().replace(
+            "LocalAdapter(state_root, __file__)",
+            "LocalAdapter(state_root, __file__, prepare_timeout_s=0.3)",
+        )
+        src += (
+            "\nimport time\nfrom pathlib import Path\n"
+            f"RFLAG = Path({str(restore_flag)!r})\n"
+            "def prepare(slot):\n    time.sleep(5)\n"
+            "def restore(slot, applied):\n"
+            "    if not RFLAG.exists():\n"
+            "        RFLAG.write_text('1')\n"
+            "        return {'cleanup_state': 'not_needed', 'checks': []}\n"
+            "    return {'cleanup_state': 'verified', 'checks': [{'key': 'manual.ok', 'value': True, 'status': 'verified'}]}\n"
+        )
+        self.plugin.write_text(src)
+        self.plan()
+        started = time.monotonic()
+        res = self.call("run", self.frozen)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 4.0)
+        self.assertEqual(res["slots"], {"held_unknown": 1})
+        # Resume invokes restore(slot, applied) even when prepare was incomplete and unblocks once verified!
+        resumed = self.call("resume", self.pid)
+        self.assertEqual(resumed["state"], "closed")
+        self.assertEqual(resumed["slots"], {"exhausted": 1})
+        attempt, = self.export()
+        self.assertEqual(attempt["reason_code"], "apply_preset_error")
+        self.assertEqual(attempt["cleanup_state"], "verified")
+
+        # Worker strict SHA enforcement: tamper plugin on disk inside prepare (after registration, before worker).
+        self.frozen = self.root / "frozen_tamper.json"
+        self.out = self.root / "export_tamper"
+        self.state = self.root / "state_tamper"
+        self.command = [sys.executable, "-m", "xhyper_bench", "--state-root", str(self.state),
+                        "--plugin", str(self.plugin)]
+        self.plugin.write_bytes((EXAMPLE / "plugin.py").read_bytes())
+        self.add_hook(
+            "from pathlib import Path\n"
+            "orig_prepare = prepare\n"
+            "def prepare(slot):\n"
+            "    applied = orig_prepare(slot)\n"
+            f"    p = Path({str(self.plugin)!r})\n"
+            "    p.write_text(p.read_text() + '\\n# mid-run tamper\\n')\n"
+            "    return applied\n"
+        )
+        self.plan()
+        res_tamper = self.call("run", self.frozen)
+        self.assertEqual(res_tamper["slots"], {"exhausted": 1})
+        attempt_t, = self.export()
+        self.assertFalse(attempt_t["completed"])
+        self.assertEqual(attempt_t["reason_code"], "worker_error")
+
+    def test_cli_inventory_passthrough_closed_drift_idempotency_and_extension_guards(self):
+        """验证 inspect/run/resume --inventory 透传、host_boot_id 透传、已关闭计划漂移幂等以及扩展名/版本拦截。"""
+        seen_inv = self.root / "seen_inventory.jsonl"
+        src = (EXAMPLE / "plugin.py").read_text().replace(
+            "def register(registry, *, state_root):",
+            "def register(registry, *, state_root, inventory=None):\n"
+            f"    with open({str(seen_inv)!r}, 'a', encoding='utf-8') as _f:\n"
+            "        _f.write(('present' if isinstance(inventory, dict) else 'none') + '\\n')",
+        )
+        src += (
+            "\norig_probe = probe\n"
+            "def probe(slot):\n"
+            "    res = orig_probe(slot)\n"
+            "    res['host_boot_id'] = 'boot-cli-7'\n"
+            "    return res\n"
+        )
+        self.plugin.write_text(src)
+        self.plan()
+        inv_path = self.root / "inventory"
+        self.call("inspect", self.frozen, "--inventory", inv_path)
+        ran = self.call("run", self.frozen, "--inventory", inv_path)
+        self.assertEqual(ran["state"], "closed")
+        attempt, = self.export()
+        self.assertEqual(attempt["host_boot_id"], "boot-cli-7")
+
+        # Edit plugin (minor drift) and resume the already-closed plan: revision must NOT increment.
+        drifted = self.plugin.read_text() + "\n# post-close comment\n"
+        self.plugin.write_text(drifted)
+        resumed = self.call("resume", self.pid, "--inventory", inv_path)
+        self.assertEqual(resumed["revision"], ran["revision"])
+        self.assertEqual(seen_inv.read_text().splitlines(), ["present", "present", "present", "present"])
+
+        # Removing EXTENSION_VERSION or changing EXTENSION_NAME must be rejected.
+        self.plugin.write_text(src.replace('EXTENSION_VERSION = "1.0.0"', 'EXTENSION_VERSION = None'))
+        self.assertIn("extension version removed", self.call("inspect", self.frozen, ok=False))
+        self.plugin.write_text(src.replace('EXTENSION_NAME = "xhyper-bench-local-fixture"', 'EXTENSION_NAME = "other"'))
+        self.assertIn("extension name mismatch", self.call("inspect", self.frozen, ok=False))
+        self.plugin.write_text(src.replace('EXTENSION_VERSION = "1.0.0"', 'EXTENSION_VERSION = "v2.0.0"'))
+        self.assertIn("invalid EXTENSION_VERSION", self.call("inspect", self.frozen, ok=False))
+
+    def test_wal_before_prepare_hard_exit_restores_or_holds_unknown(self):
+        """prepare 写入设备文件后直接 os._exit(37) 绕过 finally，resume 必须还原文件或保持 held_unknown，绝不返回 not_needed。"""
+        # Subcase A: plugin defines restore -> resume sees WAL prepare_entered=True, prepare_completed=False and restores file.
+        device_file = self.root / "device_preset.cfg"
+        device_file.write_text("original_device_state")
+        crash_once = self.root / "crash_once"
+        self.add_hook(
+            "import os\nfrom pathlib import Path\n"
+            f"DEV = Path({str(device_file)!r})\n"
+            f"CRASH = Path({str(crash_once)!r})\n"
+            "orig_prepare = prepare\n"
+            "def prepare(slot):\n"
+            "    if not CRASH.exists():\n"
+            "        CRASH.write_text('1')\n"
+            "        DEV.write_text('dirty_device_state')\n"
+            "        os._exit(37)\n"
+            "    return orig_prepare(slot)\n"
+            "def restore(slot, applied):\n"
+            "    DEV.write_text('original_device_state')\n"
+            "    return {'cleanup_state': 'verified', 'checks': [{'key': 'restore.dev', 'value': 'restored', 'status': 'verified'}]}\n"
+        )
+        self.plan()
+        crashed = subprocess.run([*self.command, "run", str(self.frozen)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(crashed.returncode, 37)
+        self.assertEqual(device_file.read_text(), "dirty_device_state")
+
+        resumed = self.call("resume", self.pid)
+        self.assertEqual(resumed["state"], "closed")
+        self.assertEqual(resumed["slots"], {"exhausted": 1})
+        self.assertEqual(device_file.read_text(), "original_device_state")
+        attempt, = self.export()
+        self.assertEqual(attempt["observation_end"], "interrupted")
+        self.assertEqual(attempt["cleanup_state"], "verified")
+
+        # Subcase B: plugin has NO restore hook -> resume must hold held_unknown, never unlock dirty file as not_needed.
+        self.frozen = self.root / "frozen_hardexit_norestore.json"
+        self.out = self.root / "export_hardexit_norestore"
+        self.state = self.root / "state_hardexit_norestore"
+        self.command = [sys.executable, "-m", "xhyper_bench", "--state-root", str(self.state),
+                        "--plugin", str(self.plugin)]
+        device_file2 = self.root / "device_preset2.cfg"
+        device_file2.write_text("original_2")
+        self.plugin.write_bytes((EXAMPLE / "plugin.py").read_bytes())
+        self.add_hook(
+            "import os\nfrom pathlib import Path\n"
+            f"DEV2 = Path({str(device_file2)!r})\n"
+            "del restore\n"
+            "def prepare(slot):\n"
+            "    DEV2.write_text('dirty_2')\n"
+            "    os._exit(37)\n"
+        )
+        self.plan()
+        crashed2 = subprocess.run([*self.command, "run", str(self.frozen)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(crashed2.returncode, 37)
+        self.assertEqual(device_file2.read_text(), "dirty_2")
+
+        resumed2 = self.call("resume", self.pid)
+        self.assertEqual(resumed2["state"], "draining")
+        self.assertEqual(resumed2["slots"], {"held_unknown": 1})
+
+    def test_private_env_never_leaks_to_exports_or_reports_and_restores_cleanly(self):
+        """prepare 修改敏感环境变量后，原始/新值/第三方改写值绝不进入导出表、原始证据或报告，且本机环境变量正确还原。"""
+        secrets = ("SYNTHETIC_OLD_VALUE", "SYNTHETIC_NEW_VALUE", "SYNTHETIC_THIRD_VALUE")
+
+        def _assert_no_secret_leaked(export_dir, report_obj):
+            report_text = json.dumps(report_obj, ensure_ascii=False)
+            for secret in secrets:
+                self.assertNotIn(secret, report_text)
+            for path in export_dir.rglob("*"):
+                if path.is_file():
+                    text = path.read_bytes().decode("utf-8", errors="replace")
+                    for secret in secrets:
+                        self.assertNotIn(secret, text, f"secret {secret} leaked in {path}")
+                    self.assertNotIn('"env_changes"', text, f"env_changes leaked in {path}")
+
+        # Case 1: clean env restore + worker receives env_overrides from 0o600 private_env.json.
+        env_in_worker = self.root / "env_in_worker"
+        env_in_restore = self.root / "env_in_restore"
+        self.add_hook(
+            "import os\nfrom pathlib import Path\n"
+            f"ENV_WORKER = Path({str(env_in_worker)!r})\n"
+            f"ENV_RESTORE = Path({str(env_in_restore)!r})\n"
+            "orig_prepare = prepare\n"
+            "def prepare(slot):\n"
+            "    applied = orig_prepare(slot)\n"
+            "    os.environ['BENCH_FAKE_KEY'] = 'SYNTHETIC_NEW_VALUE'\n"
+            "    return applied\n"
+            "orig_exercise = exercise\n"
+            "def exercise(op):\n"
+            "    ENV_WORKER.write_text(os.environ.get('BENCH_FAKE_KEY', ''))\n"
+            "    return orig_exercise(op)\n"
+            "orig_restore = restore\n"
+            "def restore(slot, applied):\n"
+            "    ENV_RESTORE.write_text(os.environ.get('BENCH_FAKE_KEY', ''))\n"
+            "    return orig_restore(slot, applied)\n"
+        )
+        self.plan()
+        sub_env = {**os.environ, "BENCH_FAKE_KEY": "SYNTHETIC_OLD_VALUE"}
+        ran = subprocess.run([*self.command, "run", str(self.frozen)], capture_output=True, text=True, timeout=20, env=sub_env)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(json.loads(ran.stdout)["slots"], {"completed": 1})
+        self.assertEqual(env_in_worker.read_text(), "SYNTHETIC_NEW_VALUE")
+        self.assertEqual(env_in_restore.read_text(), "SYNTHETIC_OLD_VALUE")
+
+        private_files = list((self.state / "receivers").rglob("private_env.json"))
+        self.assertEqual(len(private_files), 1)
+        self.assertEqual(stat.S_IMODE(private_files[0].stat().st_mode), 0o600)
+
+        self.export()
+        report = self.call("report", self.out)
+        _assert_no_secret_leaked(self.out, report)
+        checks = [json.loads(line) for line in (self.out / "checks.jsonl").read_text().splitlines()]
+        env_rows = [c for c in checks if c["key"] == "restore.env.BENCH_FAKE_KEY"]
+        self.assertEqual(len(env_rows), 1)
+        self.assertEqual((env_rows[0]["value"], env_rows[0]["status"], env_rows[0]["window"]),
+                         ("restored", "verified", "restore"))
+
+        # Case 2: third-party edits env var -> partial without overwriting, and third-party value does not leak.
+        self.frozen = self.root / "frozen_env_third.json"
+        self.out = self.root / "export_env_third"
+        self.state = self.root / "state_env_third"
+        self.command = [sys.executable, "-m", "xhyper_bench", "--state-root", str(self.state),
+                        "--plugin", str(self.plugin)]
+        env_after_third = self.root / "env_after_third"
+        self.plugin.write_bytes((EXAMPLE / "plugin.py").read_bytes())
+        self.add_hook(
+            "import os\nfrom pathlib import Path\n"
+            f"ENV_THIRD = Path({str(env_after_third)!r})\n"
+            "orig_prepare = prepare\n"
+            "def prepare(slot):\n"
+            "    applied = orig_prepare(slot)\n"
+            "    os.environ['BENCH_FAKE_KEY'] = 'SYNTHETIC_NEW_VALUE'\n"
+            "    return applied\n"
+            "orig_cal = calibrate\n"
+            "def calibrate(slot):\n"
+            "    os.environ['BENCH_FAKE_KEY'] = 'SYNTHETIC_THIRD_VALUE'\n"
+            "    return orig_cal(slot)\n"
+            "orig_restore = restore\n"
+            "def restore(slot, applied):\n"
+            "    ENV_THIRD.write_text(os.environ.get('BENCH_FAKE_KEY', ''))\n"
+            "    return orig_restore(slot, applied)\n"
+        )
+        self.plan()
+        ran2 = subprocess.run([*self.command, "run", str(self.frozen)], capture_output=True, text=True, timeout=20, env=sub_env)
+        self.assertEqual(ran2.returncode, 0, ran2.stderr)
+        self.assertEqual(env_after_third.read_text(), "SYNTHETIC_THIRD_VALUE")
+        attempt2, = self.export()
+        self.assertEqual(attempt2["cleanup_state"], "partial")
+        report2 = self.call("report", self.out)
+        _assert_no_secret_leaked(self.out, report2)
+        checks2 = [json.loads(line) for line in (self.out / "checks.jsonl").read_text().splitlines()]
+        env_rows2 = [c for c in checks2 if c["key"] == "restore.env.BENCH_FAKE_KEY"]
+        self.assertEqual(len(env_rows2), 1)
+        self.assertEqual((env_rows2[0]["value"], env_rows2[0]["status"], env_rows2[0]["window"]),
+                         ("third_party_modified", "mismatch", "restore"))
+
+    def test_nonempty_applied_without_restore_hook_and_failed_restore_check(self):
+        """非空 applied 缺少 restore 钩子时须返回 held_unknown；restore 检查行含 fail/mismatch 时不得返回 verified。"""
+        # Subcase A: non-empty applied with no restore hook -> held_unknown even though worker exited cleanly.
+        self.add_hook("del restore\n")
+        self.plan()
+        ran = self.call("run", self.frozen)
+        self.assertEqual(ran["state"], "draining")
+        self.assertEqual(ran["slots"], {"held_unknown": 1})
+        attempt, = self.export()
+        self.assertEqual(attempt["cleanup_state"], "held_unknown")
+
+        # Subcase B: restore returns verified but includes a check with status='fail' -> must NOT return verified.
+        self.frozen = self.root / "frozen_failcheck.json"
+        self.out = self.root / "export_failcheck"
+        self.state = self.root / "state_failcheck"
+        self.command = [sys.executable, "-m", "xhyper_bench", "--state-root", str(self.state),
+                        "--plugin", str(self.plugin)]
+        self.plugin.write_bytes((EXAMPLE / "plugin.py").read_bytes())
+        self.add_hook(
+            "def restore(slot, applied):\n"
+            "    return {'cleanup_state': 'verified', 'checks': [{'key': 'restore.hw', 'value': False, 'status': 'fail'}]}\n"
+        )
+        self.plan()
+        ran2 = self.call("run", self.frozen)
+        self.assertEqual(ran2["state"], "closed")
+        attempt2, = self.export()
+        self.assertNotEqual(attempt2["cleanup_state"], "verified")
+        self.assertEqual(attempt2["cleanup_state"], "partial")
+
+    def test_kill_recorded_worker_unreadable_proc_returns_held_unknown(self):
+        """/proc 枚举或 stat 读取遇到 PermissionError 时，kill_recorded_worker 必须返回 held_unknown 而非 verified。"""
+        from xhyper_bench.files import encoded, publish
+        from xhyper_bench.local.supervisor import kill_recorded_worker
+
+        op_dir = self.root / "proc_perm_op"
+        op_dir.mkdir(parents=True, exist_ok=True)
+        # Use a guaranteed-unused high PID with valid start_ticks so leader stat is ENOENT,
+        # forcing _pgid_live_members -> os.listdir("/proc") to decide.
+        publish(op_dir / "worker.json", encoded({"pid": 99999999, "pgid": 99999999, "start_ticks": 12345}))
+
+        with mock.patch("xhyper_bench.local.supervisor.os.listdir", side_effect=PermissionError(13, "denied")):
+            self.assertEqual(kill_recorded_worker(op_dir), "held_unknown")
+
+        # PermissionError reading /proc/<pid>/stat itself must also return held_unknown.
+        orig_read_text = Path.read_text
+
+        def _deny_proc_stat(path_self, *args, **kwargs):
+            if str(path_self) == "/proc/99999999/stat":
+                raise PermissionError(13, "denied")
+            return orig_read_text(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", _deny_proc_stat):
+            self.assertEqual(kill_recorded_worker(op_dir), "held_unknown")
+
+        # When kill_recorded_worker returns held_unknown, LocalAdapter.cleanup_and_restore
+        # must NOT attach stdout/stderr (worker_exited is False).
+        from xhyper_bench.local import LocalAdapter
+        import uuid
+
+        op_id = str(uuid.uuid4())
+        adapter = LocalAdapter(self.state, self.plugin)
+        rec_dir = self.state / "receivers" / op_id
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        publish(rec_dir / "worker.json", encoded({"pid": 99999999, "pgid": 99999999, "start_ticks": 12345}))
+        (rec_dir / "stdout").write_bytes(b"still-writing")
+        (rec_dir / "stderr").write_bytes(b"err-writing")
+        with mock.patch("xhyper_bench.local.supervisor.os.listdir", side_effect=PermissionError(13, "denied")):
+            out = adapter.cleanup_and_restore({"operation_id": op_id, "slot": {}}, {}, None)
+        self.assertEqual(out["cleanup_state"], "held_unknown")
+        self.assertNotIn("stdout", out["evidence"])
+        self.assertNotIn("stderr", out["evidence"])
 
     def wait_for(self, predicate):
         """轮询接收端标志，保证中断或恢复动作发生在测试指定的阶段。

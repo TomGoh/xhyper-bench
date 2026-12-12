@@ -6,6 +6,7 @@
 from contextlib import closing
 import copy
 import hashlib
+import json
 import multiprocessing
 import os
 from pathlib import Path
@@ -453,3 +454,1385 @@ class EngineTests(unittest.TestCase):
                     self.assertEqual(after["state"], "closed")
                     self.assertEqual(len(after["evidence"]), 1)
                 self.assertEqual(e.resume(p["plan_id"], {"test": Receiver()}), after)
+
+    def test_staged_lifecycle_order_and_guaranteed_restore(self):
+        """验证五阶段适配器的调用顺序、预设前值持久化，以及异常与预检失败时的必达清理还原。"""
+        events = []
+
+        class StagedFixture:
+            def __init__(self, *, ready=True, crash_run=False, cleanup_state="verified"):
+                self.ready = ready
+                self.crash_run = crash_run
+                self.cleanup_state = cleanup_state
+                self.restored_with = []
+
+            def probe(self, slot):
+                events.append("probe")
+                return {"actual_target_id": slot["target_id"], "artifact_sha256": "a" * 64, "facts": {}}
+
+            def apply_preset(self, op, before):
+                events.append("apply_preset")
+                return {
+                    "ready": self.ready,
+                    "applied": {"host.gov": {"previous": "schedutil", "applied": "performance"}},
+                    "checks": [{"key": "host.gov", "value": "performance", "status": "verified"}],
+                    "actual_target_id": op["slot"]["target_id"],
+                    "actual_artifact_sha256": "a" * 64,
+                }
+
+            def run_case(self, op, preset_state):
+                events.append("run_case")
+                if self.crash_run:
+                    raise RuntimeError("transient device error")
+                return {
+                    "completed": True,
+                    "observation_end": "endpoint",
+                    "start_state": "confirmed",
+                    "target_state": "exited",
+                    "target_exit": 0,
+                    "host_boot_id": "boot-42",
+                }
+
+            def collect(self, op, run_result, preset_state):
+                events.append("collect")
+                return {
+                    "metrics": ([] if not run_result["completed"] else [{
+                        "metric_id": "count", "metric_version": 1, "unit": "count",
+                        "observation_kind": "point", "value": 9, "lower": None, "upper": None,
+                        "coverage": "complete", "reason_code": "observed",
+                    }]),
+                    "checks": [],
+                    "evidence": {"case.log": b"ok\n"},
+                }
+
+            def cleanup_and_restore(self, op, preset_state, run_result):
+                events.append("cleanup_and_restore")
+                self.restored_with.append(preset_state)
+                return {
+                    "cleanup_state": self.cleanup_state,
+                    "checks": [{"key": "host.gov", "value": "schedutil", "status": "verified"}],
+                    "evidence": {"cleanup.log": b"restored\n"},
+                }
+
+        # 1. Normal path: all 5 stages in exact order + preset_applied event persisted.
+        p1 = plan()
+        f1 = StagedFixture()
+        s1 = self.engine.run(p1, {"test": f1})
+        self.assertEqual(events, ["probe", "apply_preset", "run_case", "collect", "cleanup_and_restore"])
+        self.assertEqual(s1["state"], "closed")
+        self.assertEqual(s1["attempts"][0]["host_boot_id"], "boot-42")
+        self.assertEqual(s1["operations"][0]["preset_state"]["applied"]["host.gov"]["previous"], "schedutil")
+        self.assertIn("preset_applied", [e["kind"] for e in s1["events"]])
+
+        # 2. run_case exception: collect and cleanup_and_restore still execute.
+        events.clear()
+        p2 = plan()
+        f2 = StagedFixture(crash_run=True)
+        s2 = self.engine.run(p2, {"test": f2})
+        self.assertEqual(events, ["probe", "apply_preset", "run_case", "collect", "cleanup_and_restore"])
+        self.assertEqual(s2["slots"][0]["state"], "exhausted")
+        self.assertEqual(s2["attempts"][0]["observation_end"], "interrupted")
+        self.assertEqual(len(f2.restored_with), 1)
+
+        # 3. Preflight mismatch: run_case skipped, cleanup_and_restore still runs to revert partial presets.
+        events.clear()
+        p3 = plan()
+        f3 = StagedFixture(ready=False, cleanup_state="partial")
+        s3 = self.engine.run(p3, {"test": f3})
+        self.assertEqual(events, ["probe", "apply_preset", "cleanup_and_restore"])
+        self.assertEqual(s3["attempts"][0]["observation_end"], "prerequisite")
+        self.assertEqual(s3["attempts"][0]["cleanup_state"], "partial")
+        self.assertEqual(s3["state"], "closed")
+
+    def test_staged_slot_boundary_recovery_after_crash_advances_plan(self):
+        """控制端在五阶段尝试的 run_case 期间崩溃后，resume 在 Slot 边界清理并还原预设，不计残缺分并推进后续格。"""
+        ctx = multiprocessing.get_context("fork")
+        root = self.root / "staged-crash"
+        p = plan(("unit-1", "unit-1"), budget=1)
+        ready, release = ctx.Event(), ctx.Event()
+
+        def run_until_mid_case():
+            class CrashingStaged:
+                def probe(self, slot):
+                    return {"actual_target_id": slot["target_id"], "artifact_sha256": "a" * 64, "facts": {}}
+
+                def apply_preset(self, op, before):
+                    return {
+                        "ready": True,
+                        "applied": {"host.mode": {"previous": "idle", "applied": "bench"}},
+                        "checks": [],
+                        "actual_target_id": op["slot"]["target_id"],
+                        "actual_artifact_sha256": "a" * 64,
+                    }
+
+                def run_case(self, op, preset_state):
+                    ready.set()
+                    release.wait(15)
+                    return {}
+
+                def collect(self, op, run_result, preset_state):
+                    return {}
+
+                def cleanup_and_restore(self, op, preset_state, run_result):
+                    return {"cleanup_state": "verified"}
+
+            Engine(root).run(p, {"test": CrashingStaged()})
+
+        child = ctx.Process(target=run_until_mid_case)
+        child.start()
+        try:
+            self.assertTrue(ready.wait(8), "child did not reach run_case")
+        finally:
+            child.kill()
+            child.join(5)
+        self.assertEqual(child.exitcode, -signal.SIGKILL)
+
+        restored_snapshots = []
+
+        class RecoveryStaged:
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "artifact_sha256": "a" * 64, "facts": {}}
+
+            def apply_preset(self, op, before):
+                return {
+                    "ready": True,
+                    "applied": {},
+                    "checks": [],
+                    "actual_target_id": op["slot"]["target_id"],
+                    "actual_artifact_sha256": "a" * 64,
+                }
+
+            def run_case(self, op, preset_state):
+                return {
+                    "completed": True, "observation_end": "endpoint",
+                    "start_state": "confirmed", "target_state": "exited", "target_exit": 0,
+                }
+
+            def collect(self, op, run_result, preset_state):
+                return {
+                    "metrics": [{
+                        "metric_id": "count", "metric_version": 1, "unit": "count",
+                        "observation_kind": "point", "value": 42, "lower": None, "upper": None,
+                        "coverage": "complete", "reason_code": "observed",
+                    }],
+                    "checks": [],
+                    "evidence": {"slot2.log": b"done\n"},
+                }
+
+            def cleanup_and_restore(self, op, preset_state, run_result):
+                if run_result is None:
+                    restored_snapshots.append(preset_state)
+                return {"cleanup_state": "verified", "target_state": "exited"}
+
+        after = Engine(root).resume(p["plan_id"], {"test": RecoveryStaged()})
+        self.assertEqual(after["state"], "closed")
+        self.assertEqual([s["state"] for s in after["slots"]], ["exhausted", "completed"])
+        self.assertEqual(len(restored_snapshots), 1)
+        self.assertEqual(restored_snapshots[0]["applied"]["host.mode"]["previous"], "idle")
+        self.assertEqual(after["attempts"][0]["observation_end"], "interrupted")
+        self.assertFalse(after["attempts"][0]["completed"])
+        self.assertEqual(len(after["metrics"]), 1)
+        self.assertEqual(after["metrics"][0]["value"], 42)
+
+    def test_staged_delayed_cleanup_recovery_preserves_evidence_refs_identity_issues_and_restore_checks(self):
+        """五阶段适配器首轮 cleanup_state=held_unknown 且含显式 evidence_refs 与 identity_issues 时，resume 须无冲突闭环。"""
+        class DelayedCleanupStaged:
+            def __init__(self):
+                self.cleanup_calls = 0
+
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "artifact_sha256": "NOT_A_SHA", "facts": {}}
+
+            def apply_preset(self, op, before):
+                return {
+                    "ready": True,
+                    "applied": {"host.mode": {"previous": "a", "applied": "b"}},
+                    "checks": [{
+                        "key": "host.mode", "value": "b", "status": "verified",
+                        "evidence_refs": ["preflight.json"],
+                    }],
+                    "evidence": {"preflight.json": b'{"ok":true}\n'},
+                }
+
+            def run_case(self, op, preset_state):
+                return {
+                    "completed": True, "observation_end": "endpoint",
+                    "start_state": "confirmed", "target_state": "exited", "target_exit": 0,
+                }
+
+            def collect(self, op, run_result, preset_state):
+                return {
+                    "metrics": [{
+                        "metric_id": "count", "metric_version": 1, "unit": "count",
+                        "observation_kind": "point", "value": 12, "lower": None, "upper": None,
+                        "coverage": "complete", "reason_code": "observed",
+                        "evidence_refs": ["case.log"],
+                    }],
+                    "checks": [],
+                    "evidence": {"case.log": b"metric=12\n"},
+                }
+
+            def cleanup_and_restore(self, op, preset_state, run_result):
+                self.cleanup_calls += 1
+                if self.cleanup_calls == 1:
+                    return {
+                        "cleanup_state": "held_unknown",
+                        "checks": [],
+                        "evidence": {"cleanup/attempt1.json": b'{"state":"held_unknown"}\n'},
+                    }
+                return {
+                    "cleanup_state": "verified",
+                    "checks": [{"key": "restore.done", "value": True, "status": "verified"}],
+                    "evidence": {"cleanup/attempt2.json": b'{"state":"verified"}\n'},
+                }
+
+        p = plan()
+        adapter = DelayedCleanupStaged()
+        first = self.engine.run(p, {"test": adapter})
+        self.assertEqual(first["state"], "draining")
+        self.assertEqual(first["slots"][0]["state"], "held_unknown")
+        self.assertIn("invalid_actual_artifact_sha256", first["attempts"][0]["identity_issues"])
+
+        after = self.engine.resume(p["plan_id"], {"test": adapter})
+        self.assertEqual(after["state"], "closed")
+        self.assertEqual(after["slots"][0]["state"], "completed")
+        self.assertEqual(after["attempts"][0]["cleanup_state"], "verified")
+        self.assertIn("invalid_actual_artifact_sha256", after["attempts"][0]["identity_issues"])
+        self.assertEqual([c["key"] for c in after["checks"]], ["host.mode", "restore.done"])
+        self.assertEqual(after["checks"][1]["window"], "restore")
+        self.assertEqual(after["metrics"][0]["value"], 12)
+
+    def test_apply_preset_exception_and_wal_checkpoint_prevent_silent_unlock(self):
+        """apply_preset 抛异常且未证实零副作用时不得以 not_needed 放锁；通过 checkpoint 记录前值后可正常回滚放锁。"""
+        class SilentFailPreset:
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                raise RuntimeError("boom midway")
+
+            def run_case(self, op, preset_state):
+                return {}
+
+            def collect(self, op, run_result, preset_state):
+                return {}
+
+            def cleanup_and_restore(self, op, preset_state, run_result):
+                return {"cleanup_state": "not_needed"}
+
+        p1 = plan(("unit-1",))
+        s1 = self.engine.run(p1, {"test": SilentFailPreset()})
+        self.assertEqual(s1["slots"][0]["state"], "held_unknown")
+        self.assertEqual(s1["attempts"][0]["cleanup_state"], "held_unknown")
+        self.assertEqual(s1["attempts"][0]["reason_code"], "apply_preset_error")
+        # Exclusive lock on unit-1 remains held; a competing plan on unit-1 must wait.
+        competing = self.engine.run(plan(("unit-1",)), {"test": SilentFailPreset()})
+        self.assertEqual(competing["slots"][0]["state"], "waiting")
+
+        class CheckpointedFailPreset:
+            def __init__(self):
+                self._cp = None
+                self.seen_in_cleanup = None
+
+            def set_checkpoint(self, fn):
+                self._cp = fn
+
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                self._cp({"applied": {"dev.freq": {"previous": "1000", "applied": "2000"}}})
+                raise RuntimeError("calibrate failed after prepare")
+
+            def run_case(self, op, preset_state):
+                return {}
+
+            def collect(self, op, run_result, preset_state):
+                return {}
+
+            def cleanup_and_restore(self, op, preset_state, run_result):
+                self.seen_in_cleanup = preset_state
+                return {"cleanup_state": "verified"}
+
+        p2 = plan(("unit-2",))
+        adapter2 = CheckpointedFailPreset()
+        s2 = self.engine.run(p2, {"test": adapter2})
+        self.assertEqual(adapter2.seen_in_cleanup["applied"]["dev.freq"]["previous"], "1000")
+        self.assertEqual(s2["attempts"][0]["cleanup_state"], "verified")
+        self.assertEqual(s2["slots"][0]["state"], "exhausted")
+        self.assertEqual(s2["state"], "closed")
+
+    def test_probe_error_waits_without_burning_budget_and_target_mismatch_records(self):
+        """只读 probe 异常保持 prepared/waiting 不消耗尝试预算；目标身份不符则记录 target_identity_mismatch。"""
+        class FlakyProbe:
+            def __init__(self):
+                self.probes = 0
+
+            def probe(self, slot):
+                self.probes += 1
+                if self.probes == 1:
+                    raise ConnectionError("adb transient hiccup")
+                return {"actual_target_id": slot["target_id"], "artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                return {"ready": True, "applied": {}, "checks": []}
+
+            def run_case(self, op, preset_state):
+                return {
+                    "completed": True, "observation_end": "endpoint",
+                    "start_state": "confirmed", "target_state": "exited", "target_exit": 0,
+                }
+
+            def collect(self, op, run_result, preset_state):
+                return {
+                    "metrics": [{
+                        "metric_id": "count", "metric_version": 1, "unit": "count",
+                        "observation_kind": "point", "value": 5, "lower": None, "upper": None,
+                        "coverage": "complete", "reason_code": "observed",
+                    }],
+                    "checks": [],
+                    "evidence": {"run.log": b"ok\n"},
+                }
+
+            def cleanup_and_restore(self, op, preset_state, run_result):
+                return {"cleanup_state": "verified"}
+
+        p = plan(budget=1)
+        flaky = FlakyProbe()
+        first = self.engine.run(p, {"test": flaky})
+        self.assertEqual(first["state"], "running")
+        self.assertEqual(first["slots"][0]["state"], "waiting")
+        self.assertEqual(first["slots"][0]["reason"], "probe_error")
+        self.assertEqual(first["operations"][0]["state"], "prepared")
+        self.assertEqual(len(first["attempts"]), 1)
+
+        after = self.engine.resume(p["plan_id"], {"test": flaky})
+        self.assertEqual(after["state"], "closed")
+        self.assertEqual(after["slots"][0]["state"], "completed")
+        self.assertEqual(len(after["attempts"]), 1)
+        self.assertEqual(after["attempts"][0]["attempt_no"], 1)
+
+        # Target identity mismatch records prerequisite failure without calling apply_preset.
+        class WrongTarget(FlakyProbe):
+            def probe(self, slot):
+                return {"actual_target_id": "wrong-board", "artifact_sha256": "a" * 64}
+
+        p2 = plan(budget=1)
+        s2 = self.engine.run(p2, {"test": WrongTarget()})
+        self.assertEqual(s2["attempts"][0]["reason_code"], "target_identity_mismatch")
+        self.assertEqual(s2["attempts"][0]["observation_end"], "prerequisite")
+        self.assertEqual(s2["attempts"][0]["start_state"], "not_started")
+
+    def test_collect_error_interrupts_attempt_and_merge_checks_preserves_runtime_drift(self):
+        """collect 异常标为 observation_end=interrupted；跨阶段同键检查保留冲突行并附加阶段窗口。"""
+        class DriftAndCollectError:
+            def __init__(self, *, fail_collect=False):
+                self.fail_collect = fail_collect
+
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                return {
+                    "ready": True, "applied": {},
+                    "checks": [
+                        {"key": "host.gov", "value": "performance", "status": "verified"},
+                        {"key": "host.only_pre", "value": "ok", "status": "verified"},
+                    ],
+                }
+
+            def run_case(self, op, preset_state):
+                return {
+                    "completed": True, "observation_end": "endpoint",
+                    "start_state": "confirmed", "target_state": "exited", "target_exit": 0,
+                    "checks": [{"key": "host.gov", "value": "powersave", "status": "mismatch"}],
+                }
+
+            def collect(self, op, run_result, preset_state):
+                if self.fail_collect:
+                    raise OSError("trace pull failed")
+                return {
+                    "metrics": [],
+                    "checks": [{"key": "host.gov", "value": "powersave", "status": "mismatch"}],
+                    "evidence": {"raw.log": b"x\n"},
+                }
+
+            def cleanup_and_restore(self, op, preset_state, run_result):
+                return {
+                    "cleanup_state": "verified",
+                    "checks": [{"key": "restore.only", "value": True, "status": "verified"}],
+                }
+
+        s_err = self.engine.run(plan(), {"test": DriftAndCollectError(fail_collect=True)})
+        self.assertFalse(s_err["attempts"][0]["completed"])
+        self.assertEqual(s_err["attempts"][0]["observation_end"], "interrupted")
+        self.assertEqual(s_err["attempts"][0]["reason_code"], "collect_error")
+
+        s_drift = self.engine.run(plan(), {"test": DriftAndCollectError(fail_collect=False)})
+        by_key = [(c["key"], c.get("window"), c["status"]) for c in s_drift["checks"]]
+        self.assertIn(("host.gov", "preflight", "verified"), by_key)
+        self.assertIn(("host.gov", "runtime", "mismatch"), by_key)
+        self.assertIn(("host.gov", "collect", "mismatch"), by_key)
+        self.assertIn(("host.only_pre", None, "verified"), by_key)
+        self.assertIn(("restore.only", "restore", "verified"), by_key)
+
+    def test_streaming_path_evidence_actual_components_and_host_boot_fallback(self):
+        """验证 Path 流式大文件证据、actual_artifact_components 及 preset_state.host_boot_id 回退透传。"""
+        trace_file = self.root / "big.trace"
+        payload = b"0123456789abcdef" * 8192
+        trace_file.write_bytes(payload)
+        comps = {"hyp": "1" * 64, "kernel": "2" * 64}
+
+        class StreamingStaged:
+            def probe(self, slot):
+                return {
+                    "actual_target_id": slot["target_id"],
+                    "artifact_sha256": "a" * 64,
+                    "actual_artifact_components": comps,
+                    "host_boot_id": "boot-99",
+                }
+
+            def apply_preset(self, op, before):
+                return {"ready": True, "applied": {}, "checks": [], "host_boot_id": "boot-99"}
+
+            def run_case(self, op, preset_state):
+                return {
+                    "completed": True, "observation_end": "endpoint",
+                    "start_state": "confirmed", "target_state": "exited", "target_exit": 0,
+                }
+
+            def collect(self, op, run_result, preset_state):
+                return {
+                    "metrics": [], "checks": [],
+                    "evidence": {"trace/big.trace": trace_file},
+                    "host_boot_id": None,  # explicit None must not mask preset_state["host_boot_id"]
+                }
+
+            def cleanup_and_restore(self, op, preset_state, run_result):
+                return {"cleanup_state": "verified"}
+
+        p = plan()
+        s = self.engine.run(p, {"test": StreamingStaged()})
+        self.assertEqual(s["state"], "closed")
+        self.assertEqual(s["attempts"][0]["host_boot_id"], "boot-99")
+        self.assertEqual(s["attempts"][0]["actual_artifact_components"], comps)
+        ev, = s["evidence"]
+        self.assertEqual(ev["size"], len(payload))
+        self.assertEqual(ev["sha256"], hashlib.sha256(payload).hexdigest())
+        stored = self.root / "runs" / p["plan_id"] / ev["path"]
+        self.assertEqual(stored.read_bytes(), payload)
+
+    def test_draining_to_running_transition_session_hooks_and_closed_drift_idempotency(self):
+        """验证 draining->running 状态切换、按 (block, variant) 复用会话、已关闭计划不写漂移及 inspect 去重。"""
+        from xhyper_bench.adapters import inspect_targets
+
+        # 1. draining -> running: single slot budget=2 held_unknown -> draining;
+        # resume recovers attempt 1 (completed=False) -> retry hits probe_error (waiting) -> plan returns to running.
+        class DrainThenProbeFail:
+            def __init__(self):
+                self.stage = 0
+
+            def probe(self, slot):
+                self.stage += 1
+                if self.stage >= 2:
+                    raise RuntimeError("temporary probe outage")
+                return {"actual_target_id": slot["target_id"], "artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                return {"ready": True, "applied": {}, "checks": []}
+
+            def run_case(self, op, preset_state):
+                return {
+                    "completed": False, "observation_end": "target_exit",
+                    "start_state": "confirmed", "target_state": "exited", "target_exit": 1,
+                }
+
+            def collect(self, op, run_result, preset_state):
+                return {"metrics": [], "checks": [], "evidence": {"a.log": b"fail\n"}}
+
+            def cleanup_and_restore(self, op, preset_state, run_result):
+                if run_result is not None:
+                    return {"cleanup_state": "held_unknown", "evidence": {"c1.json": b"1"}}
+                return {"cleanup_state": "verified", "evidence": {"c2.json": b"2"}}
+
+        p_tr = plan(("unit-tr",), budget=2)
+        tr_adapter = DrainThenProbeFail()
+        snap_drain = self.engine.run(p_tr, {"test": tr_adapter})
+        self.assertEqual(snap_drain["state"], "draining")
+        snap_run = self.engine.resume(p_tr["plan_id"], {"test": tr_adapter})
+        self.assertEqual(snap_run["state"], "running")
+        self.assertEqual(snap_run["slots"][0]["state"], "waiting")
+
+        # 2. Session hooks open/close once per (block_id, variant_id).
+        session_events = []
+
+        class SessionStaged:
+            def open_session(self, ctx):
+                key = (ctx["block_id"], ctx["variant_id"])
+                session_events.append(("open", key))
+                return key
+
+            def close_session(self, ctx, handle):
+                session_events.append(("close", handle))
+
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                return {"ready": True, "applied": {}, "checks": []}
+
+            def run_case(self, op, preset_state):
+                return {
+                    "completed": True, "observation_end": "endpoint",
+                    "start_state": "confirmed", "target_state": "exited", "target_exit": 0,
+                }
+
+            def collect(self, op, run_result, preset_state):
+                return {"metrics": [], "checks": [], "evidence": {f"{op['slot']['slot_id']}.log": b"ok"}}
+
+            def cleanup_and_restore(self, op, preset_state, run_result):
+                return {"cleanup_state": "verified"}
+
+        p_sess = plan(("u1", "u1", "u1"))
+        p_sess["slots"][0].update(block_id="b0", variant_id="v1", case_id="c1")
+        p_sess["slots"][1].update(block_id="b0", variant_id="v1", case_id="c2")
+        p_sess["slots"][2].update(block_id="b0", variant_id="v2", case_id="c1")
+        sess_adapter = SessionStaged()
+        snap_sess = self.engine.run(p_sess, {"test": sess_adapter})
+        self.assertEqual(snap_sess["state"], "closed")
+        self.assertEqual(
+            session_events,
+            [("open", ("b0", "v1")), ("close", ("b0", "v1")), ("open", ("b0", "v2")), ("close", ("b0", "v2"))],
+        )
+
+        # 3. Closed plan resume with extension_drifts must NOT bump revision; unknown plan raises ValueError.
+        rev_before = snap_sess["revision"]
+        drift = [{"file": "plugin.py", "expected_sha256": "0" * 64, "actual_sha256": "1" * 64}]
+        after_closed = self.engine.resume(p_sess["plan_id"], {"test": sess_adapter}, extension_drifts=drift)
+        self.assertEqual(after_closed["revision"], rev_before)
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            self.engine.resume(str(uuid.uuid4()), {}, extension_drifts=drift)
+
+        # 4. _frozen_slots rejects invalid instance_id; inspect_targets deduplicates probe per (adapter, target_id).
+        bad_inst = plan()
+        bad_inst["slots"][0]["instance_id"] = ""
+        with self.assertRaisesRegex(ValueError, "invalid or duplicate frozen slot"):
+            self.engine.run(bad_inst, {})
+
+        probe_calls = []
+
+        class CountingProbe:
+            def probe(self, slot):
+                probe_calls.append(slot["target_id"])
+                return {"actual_target_id": slot["target_id"]}
+
+        p_insp = plan(("same-t", "same-t", "other-t"))
+        for slot in p_insp["slots"]:
+            slot["artifact"] = {"sha256": "a" * 64}
+        inspect_targets(p_insp, {"test": CountingProbe()})
+        self.assertEqual(probe_calls, ["same-t", "other-t"])
+
+    def test_supervisor_orphan_grandchild_kill_and_null_start_ticks_guard(self):
+        """组长先退出后须清除同组孤儿孙进程；start_ticks=None 时禁止按裸 PID 误杀无关进程。"""
+        import subprocess
+        import sys
+        import time
+        from xhyper_bench.files import encoded, publish
+        from xhyper_bench.local.supervisor import kill_recorded_worker, proc_identity, proc_start_ticks
+
+        # 1. Leader spawns grandchild in same PGID and exits immediately -> kill_recorded_worker kills grandchild.
+        d1 = self.root / "orphan"
+        d1.mkdir()
+        gc_pid_file = d1 / "gc.pid"
+        leader = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import os, subprocess, sys, time; "
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                f"open({str(gc_pid_file)!r}, 'w').write(str(gc.pid)); "
+                "os._exit(0)",
+            ],
+            start_new_session=True,
+        )
+        leader_id = proc_identity(leader.pid)
+        self.assertIsNotNone(leader_id)
+        deadline = time.monotonic() + 5
+        while not gc_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(gc_pid_file.exists())
+        gc_pid = int(gc_pid_file.read_text().strip())
+        leader.wait(timeout=5)
+        try:
+            publish(d1 / "worker.json", encoded({
+                "pid": leader.pid, "pgid": leader.pid, "start_ticks": leader_id[1],
+            }))
+            self.assertIsNotNone(proc_start_ticks(gc_pid))
+            self.assertEqual(kill_recorded_worker(d1), "verified")
+            self.assertIsNone(proc_start_ticks(gc_pid))
+        finally:
+            try:
+                os.kill(gc_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        # 2. start_ticks=None must NOT signal a live unrelated process; returns held_unknown unless receipt.json exists.
+        d2 = self.root / "null_ticks"
+        d2.mkdir()
+        innocent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        try:
+            publish(d2 / "worker.json", encoded({
+                "pid": innocent.pid, "pgid": innocent.pid, "start_ticks": None,
+            }))
+            self.assertEqual(kill_recorded_worker(d2), "held_unknown")
+            self.assertIsNone(innocent.poll())  # innocent process untouched!
+            publish(d2 / "receipt.json", encoded({"completed": True}))
+            self.assertEqual(kill_recorded_worker(d2), "verified")
+            self.assertIsNone(innocent.poll())
+        finally:
+            innocent.kill()
+            innocent.wait(timeout=5)
+
+    def test_session_claims_prevent_cross_plan_hijack_and_close_session_error_is_isolated(self):
+        """验证 open_session 在取得独占锁前绝不调用、跨格会话期间持续持有锁，且 close_session 异常仅调用一次并隔离故障。"""
+        # 1. Plan A holds target:t1; Plan B with session adapter must NOT call open_session or close_session.
+        plan_a = plan(("t1",))
+        self.engine.run(plan_a, {"test": Scripted(None)})
+        b_events = []
+
+        class GuardedSessionAdapter:
+            def __init__(self, log, *, fail_close=False, on_between=None):
+                self.log = log
+                self.fail_close = fail_close
+                self.on_between = on_between
+                self.runs = 0
+
+            def open_session(self, ctx):
+                key = (ctx["block_id"], ctx["variant_id"], ctx["target_id"])
+                self.log.append(("open", key))
+                return key
+
+            def close_session(self, ctx, handle):
+                self.log.append(("close", handle))
+                if self.fail_close:
+                    raise ConnectionError("session close failed")
+
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                return {"ready": True, "applied": {}, "checks": []}
+
+            def run_case(self, op, preset_state):
+                self.runs += 1
+                if self.on_between is not None and self.runs == 1:
+                    self.on_between()
+                return {
+                    "completed": True, "observation_end": "endpoint",
+                    "start_state": "confirmed", "target_state": "exited", "target_exit": 0,
+                }
+
+            def collect(self, op, run_result, preset_state):
+                return {"metrics": [], "checks": [], "evidence": {f"{op['slot']['slot_id']}.log": b"ok"}}
+
+            def cleanup_and_restore(self, op, preset_state, run_result):
+                return {"cleanup_state": "verified"}
+
+        plan_b = plan(("t1",))
+        snap_b = self.engine.run(plan_b, {"test": GuardedSessionAdapter(b_events)})
+        self.assertEqual(snap_b["slots"][0]["state"], "waiting")
+        self.assertEqual(snap_b["slots"][0]["reason"], "resource_busy")
+        self.assertEqual(b_events, [])
+
+        # 2. Between two consecutive slots of the same (block_id, variant_id) session, claims remain held!
+        c_events = []
+        mid_check_seen = []
+
+        def check_locked_mid_session():
+            other = plan(("t2",))
+            res = self.engine.run(other, {"test": GuardedSessionAdapter([])})
+            mid_check_seen.append((res["slots"][0]["state"], res["slots"][0]["reason"]))
+
+        plan_c = plan(("t2", "t2"))
+        plan_c["slots"][0].update(block_id="b0", variant_id="v1", case_id="c1")
+        plan_c["slots"][1].update(block_id="b0", variant_id="v1", case_id="c2")
+        snap_c = self.engine.run(plan_c, {"test": GuardedSessionAdapter(c_events, on_between=check_locked_mid_session)})
+        self.assertEqual(snap_c["state"], "closed")
+        self.assertEqual(mid_check_seen, [("waiting", "resource_busy")])
+        self.assertEqual(c_events, [("open", ("b0", "v1", "t2")), ("close", ("b0", "v1", "t2"))])
+        ev_kinds = [e["kind"] for e in snap_c["events"]]
+        self.assertIn("session_opened", ev_kinds)
+        self.assertIn("session_closed", ev_kinds)
+        # After session closes, target:t2 claims are released cleanly.
+        after_c = self.engine.run(plan(("t2",)), {"test": Scripted(receipt())})
+        self.assertEqual(after_c["state"], "closed")
+
+        # 3. close_session exception: called ONCE (not twice), logs session_close_error, unrelated slot still completes!
+        d_events = []
+        plan_d = plan(("t3", "t3", "t4"))
+        plan_d["slots"][0].update(block_id="b0", variant_id="v1", case_id="c1")
+        plan_d["slots"][1].update(block_id="b0", variant_id="v2", case_id="c1")
+        plan_d["slots"][2].update(block_id="b1", variant_id="v1", case_id="c1")
+        snap_d = self.engine.run(plan_d, {"test": GuardedSessionAdapter(d_events, fail_close=True)})
+        self.assertEqual(
+            d_events,
+            [
+                ("open", ("b0", "v1", "t3")),
+                ("close", ("b0", "v1", "t3")),
+                ("open", ("b1", "v1", "t4")),
+                ("close", ("b1", "v1", "t4")),
+            ],
+        )
+        self.assertEqual([s["state"] for s in snap_d["slots"]], ["completed", "waiting", "completed"])
+        self.assertEqual(snap_d["slots"][1]["reason"], "predecessor_unresolved")
+        self.assertIn("session_close_error", [e["kind"] for e in snap_d["events"]])
+
+    def test_apply_preset_error_resume_rejects_not_needed_custom_restore_window_and_whitespace_boot_id(self):
+        """apply_preset 失败后 resume 拒绝 not_needed 放锁；非 restore 前缀恢复窗自动规范化；空白 boot_id 被拒收。"""
+        # 1. apply_preset_error resume stays held_unknown on not_needed, releases only on explicit verified.
+        class PresetErrRecovery:
+            def __init__(self):
+                self.cleanup_returns = iter([
+                    {"cleanup_state": "not_needed"},
+                    {"cleanup_state": "not_needed"},
+                    {
+                        "cleanup_state": "verified",
+                        "checks": [{"key": "post.check", "value": True, "status": "verified", "window": "post_cleanup"}],
+                        "evidence": {"cleanup/final.json": b'{"ok":true}\n'},
+                    },
+                ])
+
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                raise RuntimeError("boom")
+
+            def run_case(self, op, preset_state):
+                return {}
+
+            def collect(self, op, run_result, preset_state):
+                return {}
+
+            def cleanup_and_restore(self, op, preset_state, run_result):
+                return next(self.cleanup_returns)
+
+        p = plan(("u-preset-rec",))
+        ad = PresetErrRecovery()
+        s1 = self.engine.run(p, {"test": ad})
+        self.assertEqual(s1["slots"][0]["state"], "held_unknown")
+        s2 = self.engine.resume(p["plan_id"], {"test": ad})
+        self.assertEqual(s2["slots"][0]["state"], "held_unknown")
+        s3 = self.engine.resume(p["plan_id"], {"test": ad})
+        self.assertEqual(s3["state"], "closed")
+        self.assertEqual(s3["slots"][0]["state"], "exhausted")
+        self.assertEqual(s3["checks"][-1]["window"], "restore.post_cleanup")
+
+        # 2. Whitespace-only host_boot_id / guest_instance_id rejected by receipts.validate.
+        for field in ("host_boot_id", "guest_instance_id"):
+            with self.subTest(field=field):
+                bad = dict(receipt(), **{field: "   \t "})
+                p_ws = plan((f"ws-{field}",))
+                s_ws = self.engine.run(p_ws, {"test": Scripted(bad)})
+                self.assertEqual(s_ws["slots"][0]["state"], "held_unknown")
+                self.assertEqual(s_ws["slots"][0]["reason"], "invalid_or_conflicting_receipt")
+
+    def test_streaming_path_evidence_conflict_single_read_and_nested_sigalrm_preserves_wal(self):
+        """流式 Path 证据冲突复用已同步临时文件防内容漂移；嵌套 stage_timeouts.preset_s 慢 fsync 不击穿 WAL。"""
+        import time
+        from xhyper_bench.engine import evidence as ev_mod
+        from xhyper_bench.local import LocalAdapter
+
+        # 1. Path conflict publishes conflict copy whose bytes match conflict sha256 without re-reading source_path.
+        src = self.root / "mutating.trace"
+        src.write_bytes(b"first-version")
+        base = {
+            "plan_id": str(uuid.uuid4()), "slot_id": "s0", "block_id": "b0",
+            "variant_id": "one", "case_id": "test", "case_version": 1,
+            "instance_id": "test", "attempt_id": str(uuid.uuid4()), "operation_id": str(uuid.uuid4()),
+        }
+        run_dir = self.root / "stream_conflict_run"
+        ev_mod.publish_raw(run_dir, base, {"trace.bin": src})
+        src.write_bytes(b"second-version")
+        read_count = 0
+        orig_open = Path.open
+
+        def counting_open(self_path, *args, **kwargs):
+            nonlocal read_count
+            if self_path == src:
+                read_count += 1
+            return orig_open(self_path, *args, **kwargs)
+
+        with patch.object(Path, "open", counting_open):
+            with self.assertRaises(ev_mod.EvidenceConflict) as ctx:
+                ev_mod.publish_raw(run_dir, base, {"trace.bin": src})
+        self.assertEqual(read_count, 1)
+        conflict_bytes = (run_dir / ctx.exception.entry["path"]).read_bytes()
+        self.assertEqual(conflict_bytes, b"second-version")
+        self.assertEqual(hashlib.sha256(conflict_bytes).hexdigest(), ctx.exception.entry["sha256"])
+
+        # 2. Nested stage_timeouts.preset_s + slow fsync in apply_preset finally MUST persist WAL & restore env.
+        ext = self.root / "slow_preset_ext.py"
+        ext.write_text(
+            "import os, time\n"
+            "def probe(slot):\n"
+            "    return {'actual_target_id': slot['target_id'], 'artifact_sha256': 'a'*64, 'facts': {}, 'capabilities': []}\n"
+            "def prepare(slot):\n"
+            "    os.environ['XHYPER_NESTED_WAL_TEST'] = 'dirty_val'\n"
+            "    time.sleep(5)\n"
+            "def restore(slot, applied):\n"
+            "    return {'cleanup_state': 'not_needed', 'checks': []}\n"
+            "def exercise(op):\n"
+            "    return {'completed': True, 'metrics': []}\n",
+            encoding="utf-8",
+        )
+        p_wal = plan(("u-wal",))
+        p_wal["slots"][0]["artifact"] = {"sha256": "a" * 64}
+        p_wal["slots"][0]["stage_timeouts"] = {"preset_s": 0.2}
+        adapter = LocalAdapter(self.root, ext, prepare_timeout_s=0.2)
+        orig_fsync = os.fsync
+
+        def slow_fsync(fd):
+            time.sleep(0.02)
+            return orig_fsync(fd)
+
+        os.environ.pop("XHYPER_NESTED_WAL_TEST", None)
+        try:
+            with patch("os.fsync", slow_fsync):
+                s_wal = self.engine.run(p_wal, {"test": adapter})
+            # Env must be restored cleanly (no leak!) and WAL persisted both in DB and on disk.
+            self.assertIsNone(os.environ.get("XHYPER_NESTED_WAL_TEST"))
+            self.assertEqual(s_wal["attempts"][0]["reason_code"], "apply_preset_error")
+            preset_state = s_wal["operations"][0]["preset_state"]
+            self.assertIn("XHYPER_NESTED_WAL_TEST", preset_state["env_keys"])
+            self.assertNotIn("env_changes", preset_state)
+            self.assertNotIn("dirty_val", json.dumps(preset_state))
+            self.assertNotIn("dirty_val", json.dumps(s_wal["operations"]))
+            self.assertNotIn("dirty_val", json.dumps(s_wal))
+            op_id = s_wal["operations"][0]["operation_id"]
+            preset_file = self.root / "receivers" / op_id / "preset_state.json"
+            self.assertTrue(preset_file.is_file())
+            self.assertNotIn("dirty_val", preset_file.read_text(encoding="utf-8"))
+        finally:
+            os.environ.pop("XHYPER_NESTED_WAL_TEST", None)
+
+    def test_p0_1_checkpoint_deep_merge_preserves_first_previous_and_final_ready(self):
+        """P0-1: 增量 _checkpoint 深度合并 applied 且不覆盖首次 previous，最终 {ready: True} 保留已落盘 applied。"""
+        seen_run_state = []
+        seen_cleanup_state = []
+
+        class CheckpointAdapter:
+            def __init__(self):
+                self._cp = None
+
+            def set_checkpoint(self, fn):
+                self._cp = fn
+
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "actual_artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                self._cp({"applied": {"freq": {"previous": "1000", "current": "2000"}}})
+                self._cp({
+                    "applied": {
+                        "freq": {"previous": "2000", "current": "3000"},
+                        "gov": {"previous": "schedutil", "current": "performance"},
+                    }
+                })
+                return {"ready": True}
+
+            def run_case(self, op, state):
+                seen_run_state.append(copy.deepcopy(state))
+                r = receipt()
+                r.update(self.probe(op["slot"]))
+                return r
+
+            def collect(self, op, result, state):
+                return {}
+
+            def cleanup_and_restore(self, op, state, result):
+                seen_cleanup_state.append(copy.deepcopy(state))
+                return {"cleanup_state": "verified"}
+
+        p = plan(("u-cp",))
+        p["slots"][0]["artifact"] = {"sha256": "a" * 64}
+        s = self.engine.run(p, {"test": CheckpointAdapter()})
+        self.assertEqual(s["state"], "closed")
+        for st in (seen_run_state[0], seen_cleanup_state[0], s["operations"][0]["preset_state"]):
+            self.assertTrue(st["ready"])
+            self.assertEqual(st["applied"]["freq"]["previous"], "1000")
+            self.assertEqual(st["applied"]["freq"]["current"], "3000")
+            self.assertEqual(st["applied"]["gov"], {"previous": "schedutil", "current": "performance"})
+
+    def test_p0_2_session_fixed_resource_union_deepcopy_and_close_failure_holds_claims(self):
+        """P0-2: 会话跨连续 slot 锁定固定资源并集，open_session 获深拷贝，close_session 异常保持 draining 与占位。"""
+        import sqlite3 as _sqlite3
+
+        seen_slot_params = []
+        slot2_claims = []
+
+        class SessionAdapter:
+            def __init__(self, root, fail_close=False):
+                self.root = root
+                self.fail_close = fail_close
+                self.opens = 0
+                self.closes = 0
+
+            def open_session(self, ctx):
+                self.opens += 1
+                ctx["slot"]["parameters"]["mutated"] = "yes"
+                return {"sid": self.opens}
+
+            def close_session(self, ctx, handle):
+                self.closes += 1
+                if self.fail_close:
+                    raise RuntimeError("close_session boom")
+
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "actual_artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                seen_slot_params.append(copy.deepcopy(op["slot"]["parameters"]))
+                return {"ready": True}
+
+            def run_case(self, op, state):
+                if op["slot"]["slot_id"] == "s1":
+                    with closing(_sqlite3.connect(self.root / "state.sqlite3")) as conn:
+                        rows = conn.execute("SELECT name FROM claims WHERE released=0 ORDER BY name").fetchall()
+                        slot2_claims.extend(r[0] for r in rows)
+                r = receipt()
+                r.update(self.probe(op["slot"]))
+                return r
+
+            def collect(self, op, result, state):
+                return {}
+
+            def cleanup_and_restore(self, op, state, result):
+                return {"cleanup_state": "verified"}
+
+        p = plan(("u-sess", "u-sess"))
+        for slot in p["slots"]:
+            slot["block_id"] = "b-shared"
+            slot["artifact"] = {"sha256": "a" * 64}
+        p["slots"][0]["resources"] = ["res-a"]
+        p["slots"][1]["resources"] = ["res-b"]
+
+        ad_ok = SessionAdapter(self.root, fail_close=False)
+        s_ok = self.engine.run(p, {"test": ad_ok})
+        self.assertEqual(s_ok["state"], "closed")
+        self.assertEqual(ad_ok.opens, 1)
+        self.assertEqual(ad_ok.closes, 1)
+        self.assertNotIn("mutated", seen_slot_params[0])
+        self.assertNotIn("mutated", seen_slot_params[1])
+        self.assertIn("res-a", slot2_claims)
+        self.assertIn("res-b", slot2_claims)
+
+        # close_session failure holds claims and blocks competing plan with resource_busy
+        p_fail = plan(("u-sess-fail",))
+        p_fail["slots"][0]["artifact"] = {"sha256": "a" * 64}
+        p_fail["slots"][0]["resources"] = ["res-hold"]
+        ad_fail = SessionAdapter(self.root, fail_close=True)
+        s_fail = self.engine.run(p_fail, {"test": ad_fail})
+        self.assertEqual(s_fail["state"], "draining")
+
+        p_comp = plan(("u-other",))
+        p_comp["slots"][0]["artifact"] = {"sha256": "a" * 64}
+        p_comp["slots"][0]["resources"] = ["res-hold"]
+        s_comp = self.engine.run(p_comp, {"test": SessionAdapter(self.root, fail_close=False)})
+        self.assertEqual(s_comp["state"], "running")
+        self.assertEqual(s_comp["slots"][0]["state"], "waiting")
+        self.assertEqual(s_comp["slots"][0]["reason"], "resource_busy")
+
+    def test_p0_3_p1_4_stage_timeout_thread_guard_swallowed_timeout_and_itimer_restore(self):
+        """P0-3/P1-4: 非主线程有限超时拒绝；吞掉 TimeoutError 仍由 deadline_ns 捕获；外层 ITIMER_REAL 周期保留。"""
+        import threading
+        import time
+        from xhyper_bench.adapters import StageTimeoutUnsupportedError, call_with_timeout
+
+        # 1. Non-main thread raises StageTimeoutUnsupportedError
+        thread_errors = []
+
+        def worker():
+            try:
+                call_with_timeout(0.1, lambda: "nope")
+            except Exception as exc:
+                thread_errors.append(exc)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=5)
+        self.assertEqual(len(thread_errors), 1)
+        self.assertIsInstance(thread_errors[0], StageTimeoutUnsupportedError)
+
+        # 2. Swallowed TimeoutError still caught via deadline_ns
+        def swallow_timeout():
+            deadline = time.monotonic() + 0.12
+            while time.monotonic() < deadline:
+                try:
+                    time.sleep(0.05)
+                except TimeoutError:
+                    pass
+            return "swallowed"
+
+        with self.assertRaises(TimeoutError):
+            call_with_timeout(0.04, swallow_timeout)
+
+        # 3. Outer ITIMER_REAL interval preserved and restored
+        prev_handler = signal.getsignal(signal.SIGALRM)
+        try:
+            signal.signal(signal.SIGALRM, lambda _s, _f: None)
+            signal.setitimer(signal.ITIMER_REAL, 2.0, 0.5)
+            self.assertEqual(call_with_timeout(0.2, lambda: "fast"), "fast")
+            rem, interval = signal.getitimer(signal.ITIMER_REAL)
+            self.assertGreater(rem, 0.5)
+            self.assertAlmostEqual(interval, 0.5, places=2)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0.0, 0.0)
+            signal.signal(signal.SIGALRM, prev_handler)
+
+    def test_p0_4_5_6_control_plane_matrix_and_stage_guards(self):
+        """P0-4/5/6: 六场景控制面矩阵 + ready/completed 非布尔拒绝 + set_checkpoint(None) 异常不跳过清理 + 跨阶段同名证据命名空间隔离。"""
+        from xhyper_bench.reporting.observations import classify_observations
+
+        class MatrixAdapter:
+            def __init__(self, case):
+                self.case = case
+
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "actual_artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                if self.case == "collision":
+                    return {
+                        "ready": True,
+                        "checks": [{"key": "mode", "window": "measure", "value": "one"}],
+                        "evidence": {"trace": b"old"},
+                    }
+                if self.case == "bad_ready":
+                    return {"ready": "false"}
+                return {"ready": True}
+
+            def run_case(self, op, state):
+                r = receipt()
+                r.update(self.probe(op["slot"]))
+                r["metrics"][0]["window"] = "measure"
+                if self.case == "old":
+                    r.update(operation_id="old", payload_sha256="invalid", completed="false")
+                elif self.case == "bad_completed":
+                    r["completed"] = "no"
+                elif self.case == "no_source":
+                    r["evidence"] = {}
+                return r
+
+            def collect(self, op, result, state):
+                if self.case == "collision":
+                    return {
+                        "checks": [{"key": "mode", "window": "measure", "value": "two"}],
+                        "evidence": {"trace": b"new"},
+                    }
+                return {}
+
+            def cleanup_and_restore(self, op, state, result):
+                if self.case == "empty":
+                    return {}
+                if self.case == "mismatch":
+                    return {"checks": [{"key": "restore.mode", "value": "bad", "status": "mismatch"}]}
+                return {"cleanup_state": "verified"}
+
+        def run_case(case):
+            with tempfile.TemporaryDirectory(dir="/tmp") as root:
+                p = plan()
+                p["independent_unit"] = "block"
+                p["slots"][0].update(
+                    artifact={"sha256": "a" * 64},
+                    metrics={"count": {"metric_version": 1, "unit": "count", "direction": "neutral"}},
+                )
+                if case == "collision":
+                    p["condition_policy"] = {"mode": "must_match"}
+                s = Engine(root).run(p, {"test": MatrixAdapter(case)})
+                return s, list(classify_observations(s))
+
+        # 1. control
+        s_ctrl, obs_ctrl = run_case("control")
+        self.assertEqual(s_ctrl["state"], "closed")
+        self.assertTrue(s_ctrl["attempts"][0]["completed"])
+        self.assertEqual(s_ctrl["attempts"][0]["cleanup_state"], "verified")
+        self.assertEqual([(r["eligibility"], r["exclusions"]) for _, r in obs_ctrl], [("eligible", [])])
+
+        # 2. old
+        s_old, obs_old = run_case("old")
+        self.assertEqual(s_old["state"], "draining")
+        self.assertFalse(s_old["attempts"][0]["completed"])
+        self.assertEqual(s_old["attempts"][0]["cleanup_state"], "held_unknown")
+        self.assertEqual(obs_old, [])
+
+        # 3. empty & mismatch hold claims
+        for case in ("empty", "mismatch"):
+            s_c, _ = run_case(case)
+            self.assertEqual(s_c["state"], "draining")
+            self.assertEqual(s_c["attempts"][0]["cleanup_state"], "held_unknown")
+
+        # 4. collision preserves BOTH mode values, flags ineligible, and namespaces cross-stage trace evidence
+        s_col, obs_col = run_case("collision")
+        self.assertEqual(s_col["state"], "closed")
+        self.assertEqual([c["value"] for c in s_col["checks"] if c["key"] == "mode"], ["one", "two"])
+        self.assertEqual([(r["eligibility"], r["exclusions"]) for _, r in obs_col], [("ineligible", ["mode"])])
+        by_suffix = {e["path"].split("/raw/", 1)[1]: e for e in s_col["evidence"]}
+        self.assertIn("trace", by_suffix)
+        self.assertIn("collect/trace", by_suffix)
+        self.assertEqual(by_suffix["trace"]["sha256"], hashlib.sha256(b"old").hexdigest())
+        self.assertEqual(by_suffix["collect/trace"]["sha256"], hashlib.sha256(b"new").hexdigest())
+
+        # 5. no_source marks undetermined metric_evidence
+        s_ns, obs_ns = run_case("no_source")
+        self.assertEqual(s_ns["state"], "closed")
+        self.assertEqual(
+            [(r["eligibility"], r["exclusions"]) for _, r in obs_ns],
+            [("undetermined", ["metric_evidence"])],
+        )
+
+        # 6. ready="false" and completed="no" rejected
+        for bad_case in ("bad_ready", "bad_completed"):
+            s_bad, obs_bad = run_case(bad_case)
+            self.assertEqual(s_bad["state"], "draining")
+            self.assertFalse(s_bad["attempts"][0]["completed"])
+            self.assertEqual(s_bad["attempts"][0]["cleanup_state"], "held_unknown")
+            self.assertEqual(obs_bad, [])
+
+        # 7. set_checkpoint(None) raising does not skip cleanup_and_restore
+        cleaned = []
+
+        class FailingUnbindCheckpointAdapter:
+            def set_checkpoint(self, fn):
+                if fn is None:
+                    raise RuntimeError("unbind failed")
+
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "actual_artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                return {"ready": True}
+
+            def run_case(self, op, state):
+                r = receipt()
+                r.update(self.probe(op["slot"]))
+                return r
+
+            def collect(self, op, result, state):
+                return {}
+
+            def cleanup_and_restore(self, op, state, result):
+                cleaned.append(True)
+                return {"cleanup_state": "verified"}
+
+        p_unbind = plan(("u-unbind",))
+        p_unbind["slots"][0]["artifact"] = {"sha256": "a" * 64}
+        s_unbind = self.engine.run(p_unbind, {"test": FailingUnbindCheckpointAdapter()})
+        self.assertEqual(cleaned, [True])
+        self.assertEqual(s_unbind["state"], "closed")
+        self.assertEqual(s_unbind["attempts"][0]["cleanup_state"], "verified")
+
+    def test_p1_5_repeated_resume_held_unknown_is_idempotent_and_p1_6_collect_path_survives_cleanup(self):
+        """P1-5: 重复 resume 返回相同 held_unknown 不增检查也不增 revision；P1-6: collect Path 证据在 cleanup 删除源目录后仍可归档。"""
+        # P1-5
+        class StuckCleanupAdapter:
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "actual_artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                return {"ready": True}
+
+            def run_case(self, op, state):
+                r = receipt()
+                r.update(self.probe(op["slot"]))
+                return r
+
+            def collect(self, op, result, state):
+                return {}
+
+            def cleanup_and_restore(self, op, state, result):
+                return {
+                    "cleanup_state": "held_unknown",
+                    "checks": [{"key": "restore.lock", "value": "still_busy", "status": "mismatch"}],
+                }
+
+        p_stuck = plan(("u-stuck",))
+        p_stuck["slots"][0]["artifact"] = {"sha256": "a" * 64}
+        ad_stuck = StuckCleanupAdapter()
+        s1 = self.engine.run(p_stuck, {"test": ad_stuck})
+        self.assertEqual(s1["state"], "draining")
+        rev1 = s1["revision"]
+        checks1 = len(s1["checks"])
+
+        s2 = self.engine.resume(p_stuck["plan_id"], {"test": ad_stuck})
+        self.assertEqual(s2["state"], "draining")
+        self.assertEqual(s2["revision"], rev1)
+        self.assertEqual(len(s2["checks"]), checks1)
+
+        # P1-6: collect returns a Path inside a temp dir that cleanup_and_restore deletes
+        class EphemeralCollectAdapter:
+            def __init__(self, tmp_parent):
+                self.tmp_dir = tmp_parent / "ephemeral_collect_dir"
+
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "actual_artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                return {"ready": True}
+
+            def run_case(self, op, state):
+                r = receipt()
+                r.update(self.probe(op["slot"]))
+                return r
+
+            def collect(self, op, result, state):
+                self.tmp_dir.mkdir(parents=True, exist_ok=True)
+                p_file = self.tmp_dir / "collected.bin"
+                p_file.write_bytes(b"ephemeral-evidence-payload")
+                return {"evidence": {"collected.bin": p_file}}
+
+            def cleanup_and_restore(self, op, state, result):
+                import shutil
+                if self.tmp_dir.exists():
+                    shutil.rmtree(self.tmp_dir)
+                return {"cleanup_state": "verified"}
+
+        p_eph = plan(("u-eph",))
+        p_eph["slots"][0]["artifact"] = {"sha256": "a" * 64}
+        ad_eph = EphemeralCollectAdapter(self.root)
+        s_eph = self.engine.run(p_eph, {"test": ad_eph})
+        self.assertEqual(s_eph["state"], "closed")
+        self.assertFalse(ad_eph.tmp_dir.exists())
+        collected_entries = [e for e in s_eph["evidence"] if e["path"].endswith("/collected.bin")]
+        self.assertEqual(len(collected_entries), 1)
+        archived = self.engine.evidence_root(p_eph["plan_id"]) / collected_entries[0]["path"]
+        self.assertEqual(archived.read_bytes(), b"ephemeral-evidence-payload")
+
+    def test_p1_9_extension_git_drift_and_resume_protocol_mismatch(self):
+        """P1-9: 入口字节相同但 git commit/dirty 变化记录 drift；resume 时 staged/legacy 协议失配保持 held_unknown (protocol_mismatch)。"""
+        from xhyper_bench.extensions import load_extension
+
+        ext_file = self.root / "drift_ext.py"
+        ext_file.write_text(
+            "EXTENSION_NAME = 'demo'\nEXTENSION_VERSION = '1.0.0'\n",
+            encoding="utf-8",
+        )
+        with patch("xhyper_bench.extensions._git_identity", return_value=("aaaa1111", False)):
+            _, m_base = load_extension(ext_file, include_git=True)
+        self.assertNotIn("drift", m_base)
+
+        with patch("xhyper_bench.extensions._git_identity", return_value=("aaaa1111", True)):
+            _, m_dirty = load_extension(ext_file, expected=m_base, include_git=True)
+        self.assertIn("drift", m_dirty)
+        self.assertEqual(m_dirty["drift"]["expected_sha256"], m_dirty["drift"]["actual_sha256"])
+        self.assertEqual(m_dirty["drift"]["expected_git_dirty"], False)
+        self.assertEqual(m_dirty["drift"]["actual_git_dirty"], True)
+
+        with patch("xhyper_bench.extensions._git_identity", return_value=("bbbb2222", False)):
+            _, m_commit = load_extension(ext_file, expected=m_base, include_git=True)
+        self.assertIn("drift", m_commit)
+        self.assertEqual(m_commit["drift"]["expected_git_commit"], "aaaa1111")
+        self.assertEqual(m_commit["drift"]["actual_git_commit"], "bbbb2222")
+
+        # Protocol mismatch on resume: staged operation resumed with legacy adapter
+        class HeldStagedAdapter:
+            def probe(self, slot):
+                return {"actual_target_id": slot["target_id"], "actual_artifact_sha256": "a" * 64}
+
+            def apply_preset(self, op, before):
+                return {"ready": True}
+
+            def run_case(self, op, state):
+                r = receipt()
+                r.update(self.probe(op["slot"]))
+                return r
+
+            def collect(self, op, result, state):
+                return {}
+
+            def cleanup_and_restore(self, op, state, result):
+                return {"cleanup_state": "held_unknown"}
+
+        class LegacyOnlyAdapter:
+            def submit(self, op):
+                raise AssertionError("legacy submit must not be called on staged protocol_mismatch")
+
+            def poll(self, op):
+                raise AssertionError("legacy poll must not be called on staged protocol_mismatch")
+
+        p_proto = plan(("u-proto",))
+        p_proto["slots"][0]["artifact"] = {"sha256": "a" * 64}
+        s_init = self.engine.run(p_proto, {"test": HeldStagedAdapter()})
+        self.assertEqual(s_init["state"], "draining")
+        self.assertEqual(s_init["attempts"][0]["cleanup_state"], "held_unknown")
+
+        s_resumed = self.engine.resume(p_proto["plan_id"], {"test": LegacyOnlyAdapter()})
+        self.assertEqual(s_resumed["state"], "draining")
+        self.assertEqual(s_resumed["attempts"][0]["cleanup_state"], "held_unknown")
+        self.assertTrue(
+            any(ev.get("reason") == "protocol_mismatch" or ev.get("reason_code") == "protocol_mismatch"
+                for ev in s_resumed["events"]),
+            s_resumed["events"],
+        )
+
+    def test_p1_11_receipts_rejects_non_string_clock_domain(self):
+        """P1-11: receipts.validate 拒绝指标或检查中的非字符串 clock_domain=1。"""
+        from xhyper_bench.engine import receipts
+
+        req = {
+            "operation_id": "op-1",
+            "payload_sha256": "b" * 64,
+            "slot": {"target_id": "u-1", "artifact": {"sha256": "a" * 64}},
+        }
+        r_metric = receipt()
+        r_metric.update(
+            operation_id="op-1",
+            payload_sha256="b" * 64,
+            actual_target_id="u-1",
+            actual_artifact_sha256="a" * 64,
+        )
+        r_metric["metrics"][0]["clock_domain"] = 1
+        with self.assertRaises(ValueError):
+            receipts.validate(req, r_metric)
+
+        r_check = receipt()
+        r_check.update(
+            operation_id="op-1",
+            payload_sha256="b" * 64,
+            actual_target_id="u-1",
+            actual_artifact_sha256="a" * 64,
+        )
+        r_check["checks"][0]["clock_domain"] = 1
+        with self.assertRaises(ValueError):
+            receipts.validate(req, r_check)
+
+    def test_p2_3_inspect_targets_probes_distinct_artifacts_and_variants_separately(self):
+        """P2-3: inspect_targets 对同一 target_id 上不同 artifact 或 variant 分别探测，相同配置复用缓存。"""
+        from xhyper_bench.adapters import inspect_targets
+
+        probed = []
+
+        class CountingProbeAdapter:
+            def probe(self, slot):
+                key = (slot["target_id"], slot["variant_id"], slot["artifact"].get("sha256"))
+                probed.append(key)
+                return {"actual_target_id": slot["target_id"], "variant": slot["variant_id"],
+                        "actual_artifact_sha256": slot["artifact"].get("sha256")}
+
+        p = plan(("u-same", "u-same", "u-same", "u-same"))
+        p["variants"] = {"v1": {}, "v2": {}}
+        p["slots"][0].update(variant_id="v1", artifact={"sha256": "a" * 64})
+        p["slots"][1].update(variant_id="v2", artifact={"sha256": "a" * 64})
+        p["slots"][2].update(variant_id="v1", artifact={"sha256": "b" * 64})
+        p["slots"][3].update(variant_id="v1", artifact={"sha256": "a" * 64})
+
+        res = inspect_targets(p, {"test": CountingProbeAdapter()})
+        self.assertEqual(len(probed), 3)
+        self.assertEqual(probed, [
+            ("u-same", "v1", "a" * 64),
+            ("u-same", "v2", "a" * 64),
+            ("u-same", "v1", "b" * 64),
+        ])
+        self.assertEqual(res["slots"][0]["observed"]["variant"], "v1")
+        self.assertEqual(res["slots"][1]["observed"]["variant"], "v2")
+        self.assertEqual(res["slots"][2]["observed"]["actual_artifact_sha256"], "b" * 64)
+        self.assertEqual(res["slots"][3]["observed"], res["slots"][0]["observed"])

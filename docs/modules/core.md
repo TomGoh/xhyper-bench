@@ -17,25 +17,26 @@
 | 命令 | 输入和调用 | 输出或副作用 |
 | --- | --- | --- |
 | `plan` | 读取计划及 inventory，注册插件并解析描述 | 写含扩展摘要的冻结文件，打印计划标识及格数 |
-| `inspect` | 校验冻结文件，经注册表定位适配器，逐格调用可选 `probe` | 列出期望身份和实际探测结果 |
-| `run` | 校验冻结文件、核对插件并交给引擎 | 登记、推进计划，返回账本修订及各状态格数 |
-| `resume` | 按计划标识从账本读回计划，核对插件 | 对账并继续可运行的格，返回最新摘要 |
+| `inspect` | 校验冻结文件（可选 `--inventory`），经注册表定位适配器，按 `(adapter, target_id, variant_id, artifact_sha256, case_id, case_version, profiles, components)` 去重调用可选 `probe` | 列出期望身份和实际探测结果 |
+| `run` | 校验冻结文件、核对插件（可选 `--inventory`）并交给引擎 | 登记、推进计划，返回账本修订及各状态格数 |
+| `resume` | 按计划标识从账本读回计划，核对插件（可选 `--inventory`） | 对账并继续可运行的格，返回最新摘要 |
 | `export` | 按计划标识读取一致的账本快照，定位原始证据 | 归档该修订，并写出可复制的目录 |
 | `report` | 读取一个或多个导出目录及可选参考版本 | 在标准输出写离线分析 JSON |
+| `trend` | 读取多份导出目录、可选参考版本与 `--format` | 按语义签名输出跨计划/跨提交趋势 JSON 或 Markdown 表格 |
 
-`main` 将成功结果格式化为 JSON。已处理的输入、文件或运行错误返回退出码 2；参数解析器自行处理帮助和语法错误。run 和 resume 返回状态计数与尝试总数。逐项性能数值和尝试终态可在导出数据或离线报告中查看。可用 `test_read_export_without_controller_or_publication_backend` 核查离线命令的依赖边界。 [端到端测试](../../tests/test_cli.py) · [离线测试](../../tests/test_reporting.py)
+全局选项另提供 `--strict-plugins`，用于在需要严格审计时恢复单文件字节强校验。`main` 将成功结果格式化为 JSON（或直接输出 Markdown 文本）。已处理的输入、文件或运行错误返回退出码 2；参数解析器自行处理帮助和语法错误。run 和 resume 返回状态计数与尝试总数。逐项性能数值和尝试终态可在导出数据或离线报告中查看。可用 `test_read_export_without_controller_or_publication_backend` 核查离线命令的依赖边界。 [端到端测试](../../tests/test_cli.py) · [离线测试](../../tests/test_reporting.py)
 
 ## `xhyper_bench.adapters`
 
-`OperationAdapter` 是结构化协议。引擎向 `apply(operation)` 传递持久化载荷的副本，包括操作 UUID、尝试、计划格、超时、资源代次与摘要。接收端运行操作或返回已有回执。若控制端已经发出意图但无法确认结果，引擎随后只调用 `inspect(operation)`。返回 `None` 表示缺少确认，后端需为同一标识保留可对账的事实。 [协议](../../xhyper_bench/adapters.py) · [发送与对账](../../xhyper_bench/engine/operations.py)
+推荐后端实现五阶段协议 `StagedAdapter`：`probe(slot)`、`apply_preset(operation, before)`、`run_case(operation, preset_state)`、`collect(operation, run_result, preset_state)` 与 `cleanup_and_restore(operation, preset_state, run_result)`，并可按需提供 `set_checkpoint(fn)` 增量持久化回调、`open_session`/`close_session` 会话复用钩子与 `stage_timeouts` 默认阶段超时。模块同时提供可重入的 `call_with_timeout` 与临界区保护 `pause_stage_timeout`：有限阶段超时要求主线程 `SIGALRM`（非主线程抛出 `StageTimeoutUnsupportedError`），调用返回后复核 `deadline_ns` 防止被吞掉的 `TimeoutError` 逃逸，同时保留并恢复外层 `ITIMER_REAL` 间隔（外层剩余时间耗尽时不再重装 1ms 定时器，防止打断 WAL 持久化与 SQLite 提交）；另保留 `OperationAdapter`（`apply` / `inspect`）以兼容自定义单步接收端。 [协议](../../xhyper_bench/adapters.py) · [发送与对账](../../xhyper_bench/engine/operations.py)
 
-CLI 的 `inspect` 在冻结后的计划格上走另一条路径。它通过 `inspect_targets` 调用可选 `probe(slot)`，输出每格期望的目标、产物摘要以及观测值。未提供 probe 的后端对应 `observed: null`。探测只能证明采样当时的状态，配置实施及其回读仍属于执行后端。 [本地适配器](../../xhyper_bench/local/adapter.py) · [运行时检查](../../tests/test_cli.py)
+CLI 的 `inspect` 在冻结后的计划格上走另一条路径。它通过 `inspect_targets` 按 `(adapter, target_id, variant_id, artifact_sha256, case_id, case_version, profiles, components)` 去重调用可选 `probe(slot)`，输出每格期望的目标、实例名、产物摘要以及观测值。未提供 probe 的后端对应 `observed: null`。探测只能证明采样当时的状态，配置实施及其回读仍属于执行后端。 [本地适配器](../../xhyper_bench/local/adapter.py) · [运行时检查](../../tests/test_cli.py)
 
 ## `xhyper_bench.extensions`
 
-注册协议的输入是调用方按顺序提供的可信入口文件。每个文件读取一次；加载器对读出的字节求 SHA-256，并以同一份字节编译模块。模块名包含摘要，模块执行失败时清除这次登记的 `sys.modules` 项。随后调用 `register(registry, state_root=...)`，在同一注册表中登记场景、角色配置、用例和适配器。后一个入口由此可以复用前一个入口的登记项。 [加载与注册](../../xhyper_bench/extensions.py)
+注册协议的输入是调用方按顺序提供的可信入口文件。加载器读取文件后计算 SHA-256，校验可选的 `EXTENSION_NAME` 与语义版本号 `EXTENSION_VERSION`，并检查所在目录的 git 提交与脏状态。随后调用 `register(registry, state_root=...)`（若签名接受 `inventory` 则一并传入本地清单），并为支持 `_pin_extension` 的适配器固定已校验的模块与摘要。 [加载与注册](../../xhyper_bench/extensions.py)
 
-冻结计划按顺序保存每个入口的文件名与摘要。再次运行时，数量、顺序、名称与内容必须匹配；绝对目录可以变化。即使只修改 docstring，入口文件字节也已变化。复现旧计划时，需要提供当时的入口文件；入口引用的工具、镜像和数据需要由适配器在现场核对。注册不是跨插件事务，异常会结束本次命令，调用方使用新注册表开始下一次加载。 [冻结文件](../../xhyper_bench/planning/frozen.py) · [扩展变更与外部扩展测试](../../tests/test_cli.py)
+冻结计划按顺序保存扩展清单。默认在 `run` / `resume` 时核对数量、文件名、扩展名与语义主版本兼容性（禁止移除已声明版本号，拒绝非法版本并在失败时清理 `sys.modules`）；若单文件字节、次版本号或所在目录的 git 提交/脏工作树状态发生变化（即使入口文件字节未变），均会被检出并在未关闭计划中去重记录 `extension_drift` 事件而不阻塞续跑。显式传入 `--strict-plugins` 时，任意漂移变化都会拒绝加载。 [冻结文件](../../xhyper_bench/planning/frozen.py) · [扩展变更与外部扩展测试](../../tests/test_cli.py)
 
 ## `xhyper_bench.files`
 

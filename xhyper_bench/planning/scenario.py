@@ -26,20 +26,24 @@ class Scenario:
     analysis_set: str
     condition_policy: dict
     observers: dict
+    independent_unit: str = 'block'
+
+
+INDEPENDENT_UNITS = ('target', 'block', 'host_boot', 'guest_instance')
 
 
 def resolve_scenario(author, registry):
-    """查找场景，合并已授权的条件选择，并检查观察器与分析集的兼容性。
+    """查找场景，合并已授权的条件选择，并检查观察器、独立单元与分析集的兼容性。
 
     Args:
-        author: 已通过结构检查的计划，可声明 condition_policy、analysis_set、observers。
+        author: 已通过结构检查的计划，可声明 condition_policy、analysis_set、observers 与 independent_unit。
         registry: 提供 scenarios 与 observers 的注册表。
 
     Returns:
-        携带有效条件策略与观察器的 Scenario 对象。显式 observers 列表整体取代场景默认列表。
+        携带有效条件策略、独立单元与观察器的 Scenario 对象。显式 observers 列表整体取代场景默认列表。
 
     Raises:
-        PlanError: 场景或观察器未知，角色列表无效，条件键或取值不被允许，或诊断观察器被用于主分析集。
+        PlanError: 场景或观察器未知，角色列表无效，独立单元非法，条件键或取值不被允许，或诊断观察器被用于主分析集。
     """
     scene_name = author['scenario']
     scene = lookup(registry.scenarios, scene_name, 'scenario')
@@ -52,10 +56,13 @@ def resolve_scenario(author, registry):
             fail(f'condition_policy.{key}', 'scenario does not allow this policy')
         policy[key] = requested
     analysis = author.get('analysis_set', 'primary')
+    independent_unit = author.get('independent_unit', scene.get('independent_unit', 'block'))
+    if independent_unit not in INDEPENDENT_UNITS:
+        fail('independent_unit', f'expected one of {INDEPENDENT_UNITS!r}')
     observers = {}
     for key in author.get('observers', scene.get('observers', [])):
         desc = lookup(registry.observers, key, 'observers')
         if desc.get('diagnostic', False) and analysis != 'diagnostic':
             fail(f'observers.{key}', 'requires diagnostic analysis_set')
         observers[key] = copy.deepcopy(desc)
-    return Scenario(scene_name, scene, roles, analysis, policy, observers)
+    return Scenario(scene_name, scene, roles, analysis, policy, observers, independent_unit)

@@ -8,14 +8,18 @@
 
 | 接口（Python 伪签名） | 行为与返回值 |
 | --- | --- |
-| `freeze(resolved_plan) -> plan_id` | 离线 `plan` 已为本次实验分配唯一 `plan_id`。首次 `run` 调用 `freeze`，用原 ID 在一个事务内登记已展开计划的原始字节、散列和全部计划格。已登记且字节散列相同则复用原执行状态，同 ID 异内容时报冲突。 |
-| `run(plan_id)`、`resume(plan_id)` | 使用同一执行循环。先对账，再按冻结的顺序、资源和重试策略取下一格。计划文件内容、当前源码分支或本机环境变量的变化均不能改写已冻结输入。 |
-| `adapter.inspect(operation) -> Inspection` | 只读返回操作接受情况、当前对象身份、最后可证状态、可能尚在排队的命令及证据。预设读取、启动前检查和重连查询使用同一接口。 |
-| `adapter.apply(operation) -> Receipt` | 会改变环境的请求携带 `operation_id`、规范化载荷散列、目标身份、资源代次、前置条件和操作预算。预设写入、池提交、启动、停止、终止和恢复设置均走此接口。 |
-| `adapter.collect(attempt_id, cursor) -> Batch` | 返回源实例、连续序号或字节范围、原始数据和下一游标。游标只在证据持久化事务成功后推进。重复拉取同一段可校验重放。 |
-| `export(plan_id) -> revision` | 导出一个一致版本的数据与证据，运行中也可以调用。报告读取该版本的文件。[测量与报告](measurement.md) |
+| `Engine.run(plan, adapters, *, extension_drifts=None)` | 校验规范 UUID 与冻结计划格（含可选非空 `instance_id`），在计划独占 `flock` 内按原 `plan_id` 原子登记原始字节、散列和全部计划格，再调用调度器。同 ID 同内容复用既有执行状态，同 ID 异内容报错。 |
+| `Engine.resume(plan_id, adapters, *, extension_drifts=None)` | 与 `run` 共用 `scheduler.drive` 循环。已关闭计划直接返回不递增修订号；未关闭计划先清理前任崩溃遗留的会话占用、去重记录 `extension_drift`、恢复所有未决操作，再按冻结顺序推进。 |
+| `StagedAdapter.probe(slot) -> dict` | 推荐的五阶段协议起点。在提交 `issued` 之前以只读方式探测实际目标、产物/组件摘要、能力与环境事实；探测异常保持 `prepared`/`waiting`（`probe_error`）而不消耗重试预算。 |
+| `StagedAdapter.apply_preset(operation, before) -> dict` | 按 `required` / `best_effort` / `record_only` 应用预设并回读验证。通过引擎注入的 `set_checkpoint(fn)` 回调（深度合并嵌套 `applied`、保留首次记录的 `previous` 且不被终态 `{ready: True}` 抹除，`finally` 保证 `set_checkpoint(None)`）与调用 `prepare` 前即落盘的本地 WAL 原子持久化前值；敏感本地环境变量隔离存放于 `0o600` 的 `receivers/<op_id>/private_env.json`，可导出账本与报告仅记录 `env_keys` 与符号化恢复结果。中途异常且清理无法证实零副作用时强制保持 `held_unknown`。 |
+| `StagedAdapter.run_case(operation, preset_state) -> dict` | 在受控超时与进程/环境隔离下运行正式负载，返回启动状态、观察终点、退出信息与运行期检查行。 |
+| `StagedAdapter.collect(operation, run_result, preset_state) -> dict` | 无论成功或超时均采集指标、检查行与原始证据（支持 `bytes` 或本地文件 `Path` 分块流式发布，测量阶段的 `Path` 证据在 `cleanup_and_restore` 之前即落入 `raw/`）；采集异常记 `observation_end="interrupted"` 与 `reason_code="collect_error"`。 |
+| `StagedAdapter.cleanup_and_restore(operation, preset_state, run_result) -> dict` | 在正常/异常路径的 `finally` 以及崩溃后的 Slot 边界恢复中必达执行，清理残留进程/VM 并还原预设；已产生副作用时，缺失/空/非字典清理返回规范为 `held_unknown`，且任意 `mismatch`/`fail` 恢复检查均阻止 `verified`（降级为 `held_unknown`）。支持 `held_unknown` 经 `resume` 追加清理证据与 `restore.*` 检查行完成闭环，重复回放相同 `held_unknown` 恢复保持幂等（0 新增检查、不递增修订号）。 |
+| 可选会话与超时扩展（`open_session` / `close_session`、`stage_timeouts`） | 声明会话钩子的适配器在取得整个连续会话的固定资源并集独占 `claims`（后续格不收缩、向 `open_session` 传入 `slot` 深拷贝）后按 `(block_id, variant_id)` 复用会话并跨格保锁直至 `close_session` 确认完成，若 `close_session` 失败或崩溃未确认则保持占用（`held_unknown`/`draining`），记录 `session_opened`/`session_closed`/`session_close_error`/`session_abandoned` 事件；有限 `stage_timeouts` 依赖主线程 `SIGALRM`（非主线程抛出 `StageTimeoutUnsupportedError`），返回后复核 `deadline_ns` 防止吞掉 `TimeoutError`，并保留/恢复外层 `ITIMER_REAL` 间隔。 |
+| 兼容 `OperationAdapter.apply` / `inspect` | 保留传统单步接收端协议，供自定义远端去重服务直接返回或查询完整回执。 |
+| `export_snapshot(snapshot, evidence_root, out_dir)` | 在一致的 SQLite 读事务修订上导出 JSONL、清单与原始证据，运行中亦可调用。[测量与报告](measurement.md) |
 
-`Receipt` 至少含协议版本、`operation_id`、载荷散列、执行角色、发回者实例、接受或生效阶段、实际作用对象、原始时钟域/时刻及证据引用。计量回执另带实际工作量、单位、校验值和原始退出信息。收到 ADB 命令的退出码、池已入队回执或串口写入成功时，各自只推进对应的操作阶段。`Inspection` 引用相同身份，另给出动作结果 `applied | not_applied | partial | unknown` 及其依据。仅接受、尚待执行时保留 `accepted`。
+回执与阶段返回均校验请求绑定（`plan_id`/`attempt_id`/`operation_id`/`payload_sha256`）并对 `ready`/`completed` 强制严格 `bool`。回执至少含 `operation_id`、`completed`、`start_state`、`observation_end`、`target_state`、`target_exit`、`cleanup_state`、`checks`、`metrics` 与逻辑证据映射 `evidence`（支持 `bytes` 或本地文件 `Path`），另可携带 `reason_code`、`actual_target_id`、`actual_artifact_sha256`、`actual_artifact_components`、`host_boot_id` 与 `guest_instance_id`（拒绝纯空白标识；跨阶段不可逆追踪并透传 `actual_target_id`/`actual_artifact_sha256`/`actual_artifact_components`），且可选字段 `clock_domain`/`role`/`window`/`stage`/`metric_id`/`status` 均须为非空 `str`。跨阶段同键异内容证据按 `<stage>/<key>` 命名并改写对应 `evidence_refs`；检查行按 `(key, role, window, stage, metric_id)` 去重以保留跨阶段矛盾检查，清理检查行统一规范为 `restore` 前缀窗口；省略 `evidence_refs` 的指标仅默认绑定测量阶段证据（无则为空列表 `[]`，绝不绑定 `lifecycle.json`/`cleanup/*`/`recovery/*`）。
 
 ## 事务总账与可携带的结果
 
@@ -40,11 +44,11 @@
 | --- | --- |
 | `plans`、`slots` | `plan_id`、已冻结的 `plan.json` 原字节及 SHA-256、模式版本、执行状态。每个 `slot_id` 关联 `plan_id, block_id, variant_id, case_id`、用例版本、轮转顺序、角色、所需资源和重试/超时预算。展开时即登记未派发的格。 |
 | `attempts` | `attempt_id`、`slot_id`、`attempt_no`（从 1 起，格内唯一）、`retry_of`（首试为 `null`）、原因和实际绑定。另存阶段、启动证据、观察结束、各主体最后状态、退出、清理、证据归档情况及时间。池任务附池实例、作业 ID、派发序号和工作机。 |
-| `operations` | `operation_id`、`attempt_id`、种类、顺序/依赖、具体资源及代次、请求载荷与散列、命令前的读取、预期效果、恢复条件、状态和回执。`undo_of` 指回需要补偿的操作。同一操作的多次投递和回执作为事件追加。 |
+| `operations` | `operation_id`、`attempt_id`、种类、冻结的 `adapter_protocol`（`staged`/`legacy`，恢复时若不匹配以 `protocol_mismatch` 保持挂起）、顺序/依赖、具体资源及代次、请求载荷与散列、命令前的读取、预期效果、恢复条件、状态和回执。`undo_of` 指回需要补偿的操作。同一操作的多次投递和回执作为事件追加。 |
 | `resources`、`claims` | 资源规范键、单调递增代次、当前持有人、获取时的硬件/进程身份、占用/待对账状态与释放证据。规范键跨计划唯一占用，保留已释放的历史。 |
 | `events`、`evidence`、`checks`、`metrics` | 事件保留计划内递增序号、所属尝试/操作、角色、源实例、源序号、原始时钟与证据。证据索引记录相对路径、字节数、SHA-256、完整范围或缺口。校验及指标行引用证据并带规则/解析器版本。 |
 
-在第一次外部操作前，必须已经写出并核验 `runs/<plan_id>/plan.json`。若进程在写文件前崩溃，从总账原字节补写。原始证据按源和序号分块，写同目录临时文件，刷新文件后以无覆盖方式发布，再刷新父目录，最后在一笔事务内登记索引与采集游标。已有键且散列相同可复用。同键异内容作为证据冲突保留。断在文件发布与索引提交之间时，仅当文件与已登记的采集范围、来源及预期散列或重取结果吻合才接回。否则保留未确认文件及缺口。截断的输出仍可按实际字节入档。
+在第一次外部操作前，必须已经写出并核验 `runs/<plan_id>/plan.json`。若进程在写文件前崩溃，从总账原字节补写。原始证据支持内存 `bytes` 或本地文件 `Path`（64 KiB 分块流式拷贝与增量 SHA-256），写同目录临时文件、刷新文件后以硬链接无覆盖方式发布，再刷新父目录，最后在一笔事务内登记索引。已有键且内容相同可复用；同键异内容直接复用已同步的临时文件发布到 `raw/.conflicts/<sha256>/<name>` 作为证据冲突副本（避免二次读取变动中的源文件），并继续保留资源占用。断在文件发布与索引提交之间时，重放相同内容即可接回索引。
 
 导出器从同一个 SQLite 读事务取该 `revision` 的全部行，只收其引用的不可变原始文件。它在同一文件系统的临时目录内写 JSONL、复制或硬链接原始字节。`snapshot.json` 记录 `schema_version, plan_id, plan_sha256, revision` 和各文件行数，`SHA256SUMS` 覆盖元数据、数据行与原始文件。校验大小和散列、刷新文件和目录后，将目录原子更名并刷新父目录。`CURRENT` 由单写者原子前移到已完成的版本。证据路径均相对快照目录，复制一整个 `exports/<revision>/` 即可离线报告。控制端断电或磁盘写满时可读取最近一次发布，事务存储恢复后再签发新的操作请求。
 
@@ -68,17 +72,17 @@
 
 ## 观察截止、真实退出与收尾
 
-计划的可变执行状态依次为 `frozen`、`running`、`draining`、`closed`。所有格已完成调度或明确取消后进入 `draining`，所有收尾义务有验证或有记录地移交给资源所有者后才可 `closed`。尝试从 `preparing` 经 `observing` 进入 `settling`，有终止观察事实与收尾结论后进入 `recorded`。启动前发现缺条件可从 `preparing` 直接进入 `settling`。`held_unknown` 可随 `recorded` 的尝试保留。后来的清理证据追加为新版本。尚未派发的格保留原因与零次启动记录。
+计划的可变执行状态为 `frozen`、`running`、`draining`、`closed`。全部格进入终态（`completed`/`exhausted`）时经 `draining` 推进到 `closed`；仅余 `held_unknown` 与终态时停在 `draining` 等待后续 `resume`；若 `held_unknown` 恢复后产生新的待运行重试格，计划状态自动从 `draining` 切回 `running`。尝试从 `preparing` 经 `observing` 进入 `recorded` 或 `held_unknown`。五阶段适配器在控制端中断后的恢复发生在 Slot 边界：调用 `cleanup_and_restore` 清理残留并还原预设，将受污染尝试记为 `observation_end="interrupted"`（不计分）并释放资源；若首次尝试已含测量回执但清理为 `held_unknown`，延迟恢复保留既有证据引用与 `identity_issues` 并允许追加 `restore.*` 检查行与内容散列命名的清理证据，重复回放相同的 `held_unknown` 恢复保持幂等（0 新增检查、0 修订号递增）；若失败原因为 `apply_preset_error`，恢复时仅接受显式 `verified`/`partial` 才放锁。
 
 | 事实字段 | 记法 |
 | --- | --- |
-| `start_state`、`observation_end` | 启动为 `confirmed`、`not_started` 或 `unknown`。观测结束保存 `endpoint`、`target_exit`、`deadline`、`observer_lost`、`cancelled` 或 `prerequisite`，连同截止点、最后阶段及所观察的主体。进行中为 `null`。 |
-| `target_state`、`target_exit` | 分主体记录 `running`、`exited`、`absent`、`unknown` 或 `not_started`，以及最后观测时点或区间。`target_exit` 带具名主体、原始状态/退出码/信号、报告者、取得方式和证据。未知值为 `null`。父进程的 `wait`、系统管理器针对该 VM 的退出记录或带请求标识的命令回执都须明确自身所属层。 |
-| `cleanup_state` | `not_needed`、`pending`、`verified`、`partial`、`held_unknown` 或 `handed_over`，逐资源附停止、升级、恢复结果和回读。手工移交记录实际接收者、时间、范围与后续所有权。释放给其他实验仍须满足资源可用的核验条件。 |
+| `start_state`、`observation_end` | 启动为 `confirmed`、`not_started` 或 `unknown`。观测结束保存 `endpoint`、`target_exit`、`deadline`、`prerequisite`、`interrupted` 或 `observer_lost`。进行中为 `null`。 |
+| `target_state`、`target_exit` | 分主体记录 `running`、`exited`、`absent`、`unknown` 或 `not_started`。`target_exit` 为已知整数退出码（要求 `target_state="exited"`），未知值为 `null`。 |
+| `cleanup_state` | `not_needed`、`pending`、`verified`、`partial`、`held_unknown`。`held_unknown` 强制保留资源占用；`partial` 在报告层显式记为 `partial_cleanup` 排除计分。 |
 
 计划分别规定入队、启动/就绪、工作负载、取证与收尾预算，以及允许的进展源。绝对截止记录执行者、单调时钟与该时钟所属 Boot ID。重连同次启动可从该截止点继续，同一时钟失效则用目标保存的时间与证据恢复。只剩断线前最后一次反馈时，将中间时段记为未知。到截止先封存观察边界和已知的局部输出，再执行有界的取证与收尾。证实目标在截止仍未到达端点才可提供右删失下界。外部进程结束、采集器先退出、Guest 提前退出 33 和控制端发信号是四件可独立发生的事。QEMU Host 收到有效应答即可完成对应观测，之后监视器退出由另一操作记录。
 
-收尾从总账读取本次创建或修改过的对象，按依赖逆序逐项处理。先由产品接口对确属本次的对象正常停止，再等待计划中的宽限期。仍存活且实例可确认时才升级到该用例允许的终止方式。清理使用新的 `operation_id` 并引用原操作，重复恢复时先查已达状态。自己的子进程在存活控制者下收集 `wait` 状态并排空输出。工作机记录 `(worker_id, boot_id, pid_namespace, pid, start_ticks)` 以及专属进程组或 cgroup。跨重连发信号优先使用已核实进程的 pidfd 或只属于该尝试的 cgroup，对进程树验证所有者和组内存活成员。组长退出仍须处理占用管道的后代。组身份无法确认时保留现场，不能把数字 PID 或进程组号当作授权。
+收尾从总账读取本次创建或修改过的对象，按依赖逆序逐项处理。先由产品接口对确属本次的对象正常停止，再等待计划中的宽限期。仍存活且实例可确认时才升级到该用例允许的终止方式。本地进程监督通过启动就绪管道确保含 `(pid, pgid, start_ticks)`（保留僵尸态有效启动刻度）的 `worker.json` 落盘后再放行子进程，使用 `pidfd` 与全整数纳秒截止时刻监控退出；恢复清理时若 `start_ticks` 缺失则拒绝按裸 PID 发信号（无 `receipt.json` 返回 `held_unknown`），有效时扫描 `/proc/*/stat` 清除含孤儿孙进程在内的全部 PGID/SID 存活成员并等待进程组彻底清空。工作机与远端后端遵循同样原则：跨重连发信号必须锚定已核实的进程/cgroup 实例身份，不能把裸数字 PID 或进程组号当作授权。
 
 恢复预设时，检查资源和作用域、当前代次、设置的当前值/修订以及本次确认写入的值。通过目标提供的条件更新或覆盖所有写者的独占机制把它还原为原值，再回读。原先已符合的设置无需写回。第三方已改值、启动代次不符或不能排除其他写者时保留差异，在该项记 `partial` 或 `held_unknown`。一轮重启只证明上次启动中的进程已消失，持久化设置和文件还要逐项核验。释放资源须有适用于该资源的证据，例如专属进程域已空、对应 TAP 实例已消失、预设已恢复。已证安全的资源可以先释放。
 

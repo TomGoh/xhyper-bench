@@ -59,6 +59,7 @@ def _frozen_slots(frozen):
     for slot in slots:
         if (not all(isinstance(slot.get(k), str) and slot[k]
                     for k in ("slot_id", "adapter", "target_id", "case_id", "variant_id", "block_id"))
+                or ("instance_id" in slot and (not isinstance(slot["instance_id"], str) or not slot["instance_id"]))
                 or type(slot.get("case_version")) is not int or slot["case_version"] < 1
                 or slot["slot_id"] in seen or type(slot.get("timeout_s")) is not int
                 or slot["timeout_s"] <= 0 or not isinstance(slot.get("resources"), list)
@@ -105,12 +106,13 @@ class Engine:
         """
         return self.state_root / "runs" / _plan_id(plan_id)
 
-    def run(self, plan: dict, adapters: Mapping[str, OperationAdapter]) -> dict:
+    def run(self, plan: dict, adapters: Mapping[str, object], *, extension_drifts=None) -> dict:
         """登记冻结输入，并按原计划格顺序推进一次调度。
 
         Args:
             plan: 已展开的可序列化计划，包含 plan_id、slots 和每格尝试预算。
             adapters: 计划中适配器名称到后端对象的映射，供交付操作及查回执使用。
+            extension_drifts: 可选的扩展漂移记录列表，非空时写入账本事件供审计追溯。
 
         Returns:
             释放计划锁后读取的账本快照。若有资源占用或未能确认回执，快照可包含待续跑的格。
@@ -125,15 +127,16 @@ class Engine:
         slots = _frozen_slots(frozen)
         with store.controller_connection(self.state_root, pid) as db:
             store.register(db, pid, frozen, slots)
-            scheduler.drive(db, self.evidence_root(pid), pid, adapters)
+            scheduler.drive(db, self.evidence_root(pid), pid, adapters, extension_drifts=extension_drifts)
         return self.snapshot(pid)
 
-    def resume(self, plan_id: str, adapters: Mapping[str, OperationAdapter]) -> dict:
-        """从账本中的冻结计划继续调度，先核查已发出且尚待确认的操作。
+    def resume(self, plan_id: str, adapters: Mapping[str, object], *, extension_drifts=None) -> dict:
+        """从账本中的冻结计划继续调度，先在 Slot 边界核查或清理未确认的操作。
 
         Args:
             plan_id: 当前账本中已登记的规范 UUID。
-            adapters: 适配器名称到后端对象的映射。恢复原操作时使用 inspect 查询相同请求。
+            adapters: 适配器名称到后端对象的映射。五阶段后端在恢复时执行安全清理与预设还原。
+            extension_drifts: 可选的扩展漂移记录列表，非空时写入账本事件供审计追溯。
 
         Returns:
             本轮调度后的快照，仍未确认的操作保留状态和资源占用。
@@ -144,7 +147,7 @@ class Engine:
         """
         pid = _plan_id(plan_id)
         with store.controller_connection(self.state_root, pid) as db:
-            scheduler.drive(db, self.evidence_root(pid), pid, adapters)
+            scheduler.drive(db, self.evidence_root(pid), pid, adapters, extension_drifts=extension_drifts)
         return self.snapshot(pid)
 
     def snapshot(self, plan_id: str) -> dict:

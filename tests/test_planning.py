@@ -99,7 +99,8 @@ class PlannerTests(unittest.TestCase):
         self.author['overrides'] = {'host.depth': 5, 'guest.flags': ['y']}
         prof = settings()
         self.assertEqual(prof['host']['settings']['host.depth'],
-                         dict(value=5, source='overrides', profile_version=4, profile_id='platform'))
+                         dict(value=5, source='overrides', profile_version=4,
+                              profile_id='platform', enforcement='required'))
         self.assertEqual(prof['guest']['settings']['guest.flags']['value'], ['y'])
         self.author['role_profiles'] = {'host': 'default'}
         self.assertEqual(settings()['host']['id'], 'generic')
@@ -137,7 +138,7 @@ class PlannerTests(unittest.TestCase):
     def test_cases_rejected(self):
         """通过显式用例列表构造重复 ID、未知版本及无效参数，再替换所需角色，核对各项规划错误。"""
         del self.author['suite']
-        for desc, error in [(self.cases * 2, 'duplicate case_id'),
+        for desc, error in [(self.cases * 2, 'duplicate instance_id'),
                             ([{**self.cases[0], 'case_version': 7}], 'unknown'),
                             ([{**self.cases[0], 'parameters': {'n': False}}], 'expected integer'),
                             ([{**self.cases[0], 'parameters': {'new': 1}}], 'unknown parameter')]:
@@ -216,3 +217,90 @@ class PlannerTests(unittest.TestCase):
             self.plan()
         self.author['analysis_set'] = 'diagnostic'
         self.assertEqual(self.plan()['observers']['trace']['version'], 2)
+
+    def test_parameterized_case_instances_and_independent_unit(self):
+        """同一计划内可用不同 instance_id 实例化同一用例模板并扫描不同参数，同时透传独立单元声明。"""
+        del self.author['suite']
+        self.author['cases'] = [
+            {'instance_id': 'one-small', 'case_id': 'one', 'case_version': 2, 'parameters': {'n': 1}},
+            {'instance_id': 'one-large', 'case_id': 'one', 'case_version': 2, 'parameters': {'n': 16}},
+        ]
+        self.author['independent_unit'] = 'host_boot'
+        p = self.plan()
+        self.assertEqual(p['independent_unit'], 'host_boot')
+        first_two = p['slots'][:2]
+        self.assertEqual([s['instance_id'] for s in first_two], ['one-small', 'one-large'])
+        self.assertEqual([s['case_id'] for s in first_two], ['one', 'one'])
+        self.assertEqual([s['parameters'] for s in first_two], [{'n': 1}, {'n': 16}])
+        self.author['independent_unit'] = 'invalid_unit'
+        with self.assertRaisesRegex(PlanError, 'independent_unit'):
+            self.plan()
+
+    def test_profile_enforcement_modes(self):
+        """校验 Profile 的 required / best_effort / record_only 策略及条件策略自动降级。"""
+        self.registry.profiles['platform']['settings']['host.soft'] = {
+            'type': 'string', 'default': 'auto', 'enforcement': 'best_effort',
+        }
+        self.registry.profiles['platform']['settings']['host.obs'] = {
+            'type': 'string', 'default': 'any', 'enforcement': 'required',
+        }
+        self.registry.scenarios['test']['condition_policy']['host.obs'] = 'record_only'
+        prof = self.plan()['slots'][0]['profiles']['host']['settings']
+        self.assertEqual(prof['host.depth']['enforcement'], 'required')
+        self.assertEqual(prof['host.soft']['enforcement'], 'best_effort')
+        self.assertEqual(prof['host.obs']['enforcement'], 'record_only')
+        self.registry.profiles['platform']['settings']['host.bad'] = {
+            'type': 'string', 'default': 'x', 'enforcement': 'loose',
+        }
+        with self.assertRaisesRegex(PlanError, 'enforcement'):
+            self.plan()
+
+    def test_profile_best_effort_inheritance_across_subprofile_overrides_and_record_only(self):
+        """子 Profile 省略 enforcement、叠加场景设置与 overrides 时须继承 best_effort，且 record_only 同等降级。"""
+        self.registry.profiles['generic']['settings']['host.soft'] = {
+            'type': 'enum', 'values': ['optimal', 'balanced', 'fallback'],
+            'default': 'optimal', 'enforcement': 'best_effort',
+        }
+        # Sub-profile narrows allowed values without repeating enforcement.
+        self.registry.profiles['platform']['settings']['host.soft'] = {
+            'type': 'enum', 'values': ['optimal', 'fallback'],
+        }
+        self.registry.scenarios['test']['settings']['host.soft'] = 'fallback'
+        self.author['overrides'] = {'host.soft': 'optimal'}
+        prof = self.plan()['slots'][0]['profiles']['host']['settings']
+        self.assertEqual(prof['host.soft']['enforcement'], 'best_effort')
+        self.assertEqual(prof['host.soft']['value'], 'optimal')
+        self.assertEqual(prof['host.soft']['source'], 'overrides')
+
+        # condition_policy=record_only downgrades best_effort as well as required.
+        self.registry.scenarios['test']['condition_policy']['host.soft'] = 'record_only'
+        prof_rec = self.plan()['slots'][0]['profiles']['host']['settings']
+        self.assertEqual(prof_rec['host.soft']['enforcement'], 'record_only')
+
+    def test_float_overrides_metric_independent_unit_and_stage_timeouts(self):
+        """校验 overrides 支持有限浮点数、指标级 independent_unit 合法性以及分阶段超时合并。"""
+        self.registry.profiles['platform']['settings']['host.ratio'] = {
+            'type': 'number', 'minimum': 0.0, 'maximum': 2.0, 'default': 1.0,
+        }
+        self.author['overrides'] = {'host.ratio': 1.25}
+        self.author['stage_timeouts'] = {'probe_s': 15, 'preset_s': 45}
+        self.registry.cases['two', 2]['stage_timeouts'] = {'probe_s': 10, 'cleanup_s': 30}
+        self.registry.cases['two', 2]['metrics'] = {
+            'lat': {'metric_version': 1, 'unit': 'ms', 'direction': 'lower', 'independent_unit': 'host_boot'},
+        }
+        p = self.plan()
+        slot0 = p['slots'][0]
+        self.assertEqual(slot0['profiles']['host']['settings']['host.ratio']['value'], 1.25)
+        self.assertEqual(slot0['stage_timeouts'], {'probe_s': 15, 'preset_s': 45, 'cleanup_s': 30})
+        self.assertEqual(slot0['metrics']['lat']['independent_unit'], 'host_boot')
+
+        # Bool must still be rejected for number overrides.
+        self.author['overrides'] = {'host.ratio': True}
+        with self.assertRaisesRegex(PlanError, 'expected finite number'):
+            self.plan()
+        self.author.pop('overrides')
+
+        # Invalid metric independent_unit rejected.
+        self.registry.cases['two', 2]['metrics']['lat']['independent_unit'] = 'bogus'
+        with self.assertRaisesRegex(PlanError, 'independent_unit'):
+            self.plan()

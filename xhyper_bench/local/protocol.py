@@ -1,6 +1,6 @@
-"""定义本地进程之间共用的命令行、模块搜索路径与回执初始字段。
+"""定义本地工作进程共用的命令行、模块搜索路径与回执初始字段。
 
-调用方选择 supervise 或 execute 模式，用相同解释器启动。receipt 提供起始状态；工作进程添加测量结果，监督进程确认终态并发布。
+调用方以 execute 模式使用相同解释器启动独立工作子进程。receipt 提供起始状态；工作进程添加测量结果，监督进程确认终态并发布。
 """
 
 import os
@@ -11,14 +11,14 @@ import xhyper_bench
 
 
 def child_command(mode, directory):
-    """为同一个 Python 解释器构造本地接收端子进程参数。
+    """为同一个 Python 解释器构造本地工作子进程参数。
 
     Args:
-        mode: 内部模式 supervise 或 execute。
+        mode: 内部模式 execute。
         directory: 本次操作的目录。
 
     Returns:
-        可直接传给 Popen 的参数列表。execute 的调用方还需附上管道描述符。
+        可直接传给 Popen 的参数列表。调用方另行附上启动通知与就绪管道描述符。
     """
     return [sys.executable, "-m", "xhyper_bench.local", mode, str(directory)]
 

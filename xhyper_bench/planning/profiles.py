@@ -80,6 +80,17 @@ def _select(profiles, role, facts, selected):
     return base, selected
 
 
+ENFORCEMENTS = ('required', 'best_effort', 'record_only')
+
+
+def _enforcement(spec, path):
+    """校验 Profile 设置项的强弱约束策略，缺省为 required。"""
+    mode = spec.get('enforcement', 'required')
+    if mode not in ENFORCEMENTS:
+        fail(f'{path}.enforcement', f'expected one of {ENFORCEMENTS!r}')
+    return mode
+
+
 def _role_settings(profiles, role, base, selected, spec_index):
     """先应用基础 Profile 再应用所选 Profile，为一个角色构造设置和来源记录。
 
@@ -94,7 +105,7 @@ def _role_settings(profiles, role, base, selected, spec_index):
         含 id、version、settings 和按应用顺序排列的 descriptor_sha256 列表的字典。
 
     Raises:
-        PlanError: 版本、值或作用域不合法，设置键跨角色重名，或两层对同一设置声明不同单位。
+        PlanError: 版本、值、约束策略或作用域不合法，设置键跨角色重名，或两层对同一设置声明不同单位。
     """
     settings = {}
     layers = [name for name in dict.fromkeys((base, selected)) if name is not None]
@@ -102,21 +113,30 @@ def _role_settings(profiles, role, base, selected, spec_index):
         desc = profiles[profile]
         ver = positive_integer(desc['version'], f'profiles.{profile}.version')
         for key, spec in desc.get('settings', {}).items():
+            inherited_enforcement = None
             if key in spec_index:
-                owner, base_spec, _, _ = spec_index[key]
+                owner, base_spec, _, _, inherited_enforcement = spec_index[key]
                 if owner != role:
                     fail(f'profiles.{profile}.{key}', 'setting owned by multiple roles')
                 if base_spec.get('unit') != spec.get('unit'):
                     fail(f'profiles.{profile}.{key}', 'setting unit differs from default profile')
             if spec.get('scope', role) != role:
                 fail(key, 'setting scope does not match role')
-            spec_index[key] = (role, spec, profile, ver)
+            if 'enforcement' in spec:
+                enforcement = _enforcement(spec, f'profiles.{profile}.{key}')
+            elif inherited_enforcement is not None:
+                enforcement = inherited_enforcement
+            else:
+                enforcement = _enforcement(spec, f'profiles.{profile}.{key}')
+            spec_index[key] = (role, spec, profile, ver, enforcement)
             if 'default' in spec:
                 settings[key] = dict(value=checked_value(spec['default'], spec, key),
                                      profile_id=profile, profile_version=ver,
+                                     enforcement=enforcement,
                                      source='default' if profile == base else 'profile')
             elif key in settings:
                 settings[key]['value'] = checked_value(settings[key]['value'], spec, key)
+                settings[key]['enforcement'] = enforcement
     return dict(
         id=selected or 'default',
         version=profiles[selected]['version'] if selected else 1,
@@ -135,7 +155,7 @@ def resolve_profiles(profiles, scenario, author, target):
         target: 清单中的一个目标，含平台与各角色声明。
 
     Returns:
-        角色名到解析后 Profile 的字典。每个有效设置记录 value、profile_id、profile_version 和 source。
+        角色名到解析后 Profile 的字典。每个有效设置记录 value、profile_id、profile_version、enforcement 和 source。
 
     Raises:
         PlanError: 角色或选择器无效，Profile 不唯一，或设置的类型、单位、范围与作用域冲突。
@@ -157,7 +177,13 @@ def resolve_profiles(profiles, scenario, author, target):
     for source, values in ((f'scenario.{scenario.name}', scene.get('settings', {})),
                            ('overrides', author.get('overrides', {}))):
         for key, value in values.items():
-            role, spec, profile, ver = lookup(spec_index, key, source)
+            role, spec, profile, ver, enforcement = lookup(spec_index, key, source)
             result[role]['settings'][key] = dict(value=checked_value(value, spec, f'{source}.{key}'),
-                                                 profile_id=profile, profile_version=ver, source=source)
+                                                 profile_id=profile, profile_version=ver,
+                                                 enforcement=enforcement,
+                                                 source=source)
+    for role_data in result.values():
+        for key, meta in role_data['settings'].items():
+            if scenario.condition_policy.get(key) == 'record_only' and meta['enforcement'] in ('required', 'best_effort'):
+                meta['enforcement'] = 'record_only'
     return result

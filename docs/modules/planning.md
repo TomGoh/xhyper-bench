@@ -20,13 +20,13 @@
 
 `resolve_scenario` 按名称取出场景，检查角色列表的元素与唯一性，再复制场景的条件策略。作者可以把已声明条件设为 `must_match`、保留当前策略，或采用场景在 `condition_choices` 中对该条件许可的取值。额外条件名和未获许可的策略会报错。场景描述符本身保留下来，后续阶段分别从中读取资源、参数和默认 Profile。
 
-作者指定的观察器列表整体取代场景列表，显式空列表也有这种效果。每个观察器必须能按名称找到，带 `diagnostic` 标志者只能用于 `analysis_set=diagnostic`。规划器复制入选的观察器描述符。输出对象 `Scenario` 同时携带角色、策略及分析集，供各变体共享。测试 `test_pairing_unit_and_observers` 验证诊断观察器在两个分析集下的不同行为。[场景解析](../../xhyper_bench/planning/scenario.py) · [规划测试](../../tests/test_planning.py)
+作者指定的观察器列表整体取代场景列表，显式空列表也有这种效果。每个观察器必须能按名称找到，带 `diagnostic` 标志者只能用于 `analysis_set=diagnostic`。场景与作者计划均可声明 `independent_unit`（允许 `target`、`block`、`host_boot`、`guest_instance`，默认 `block`），供离线分层估计器确定独立重复单元。输出对象 `Scenario` 同时携带角色、独立单元、策略及分析集，供各变体共享。测试 `test_pairing_unit_and_observers` 与 `test_parameterized_case_instances_and_independent_unit` 验证这些约束。[场景解析](../../xhyper_bench/planning/scenario.py) · [规划测试](../../tests/test_planning.py)
 
 ## `xhyper_bench.planning.cases`
 
-`resolve_cases` 将指定套件的选择列表或作者的 `cases` 依次展开。每个条目按名称与版本查表，同时要求一个计划中的 `case_id` 唯一。因此，同一 ID 的两个版本不能放在同一份计划的用例列表内。规划器随后检查用例对场景的适用性、所需角色是不是场景角色的子集，以及适配器名称是否有注册。
+`resolve_cases` 将指定套件的选择列表或作者的 `cases` 依次展开。每个条目按 `(case_id, case_version)` 查表，并支持可选的 `instance_id`（缺省等于 `case_id`）作为计划内唯一实例键，因此同一用例模板可在同一份计划内以不同参数组合多次实例化。规划器随后检查用例对场景的适用性、所需角色是不是场景角色的子集，以及适配器名称是否有注册。 [用例解析](../../xhyper_bench/planning/cases.py) · [规划测试](../../tests/test_planning.py)
 
-参数按定义默认值、场景的用例参数、该条用例选择的参数这三个来源取值，后两层按键覆盖。所有值走同一套描述符校验。没有默认值的必填项缺失或出现未声明的参数会终止展开。超时使用选择项指定的正整数秒数，未指定时采用用例的超时。指标必须有正整数版本、单位和方向。声明了角色或窗口的指标还需满足相应约束。原始描述符保留给目标绑定，便携记录只携带选择结果与用例定义指纹。测试 `test_cases_rejected` 和 `test_metric_descriptor_must_resolve_before_execution` 覆盖这些错误路径。[用例解析](../../xhyper_bench/planning/cases.py) · [规划测试](../../tests/test_planning.py)
+参数按定义默认值、场景的用例参数、该条用例选择的参数这三个来源取值，后两层按键覆盖。所有值走同一套描述符校验。没有默认值的必填项缺失或出现未声明的参数会终止展开。超时使用选择项指定的正整数秒数，未指定时采用用例的超时；可选的 `stage_timeouts`（`probe_s` / `preset_s` / `collect_s` / `cleanup_s`）按用例默认、作者计划顶层、单项选择的顺序合并。指标必须有正整数版本、单位和方向；声明了角色、窗口或指标级 `independent_unit` 时须满足相应约束。原始描述符保留给目标绑定，便携记录只携带选择结果与用例定义指纹。测试 `test_cases_rejected`、`test_metric_descriptor_must_resolve_before_execution` 和 `test_float_overrides_metric_independent_unit_and_stage_timeouts` 覆盖这些路径。[用例解析](../../xhyper_bench/planning/cases.py) · [规划测试](../../tests/test_planning.py)
 
 ## `xhyper_bench.planning.inventory`
 
@@ -49,7 +49,7 @@
 
 自动选择最高等级的唯一匹配项，同级歧义报错。显式名称仍必须匹配角色和目标。显式选中某个基础 Profile 时，它可以消除多个基础候选之间的歧义。未注册名为 `default` 的 Profile 时，选择器 `default` 采用匹配的基础项。完全没有匹配项时，自动选择会得到 ID 为 `default`、版本 1、设置为空的结果。
 
-解析器按基础层、选中层合并设置，同一个 Profile 只应用一次。每个键只能有一个所属角色，声明的 `scope` 必须一致，重定义同一键必须保持 `unit`。上层重新声明约束但未给默认值时，已有值按新约束复核，保留原有值的来源。随后用场景 `settings` 和作者 `overrides` 依次覆盖已声明的键。最终设置记录值、有效来源及关联 Profile 版本，Profile 记录另有按应用顺序排列的描述符摘要。测试 `test_profile_layers_and_role_facts`、`test_profile_ambiguity_and_explicit_selection` 与 `test_explicit_generic_profile_and_unit_compatibility` 说明这些优先关系。[Profile 解析](../../xhyper_bench/planning/profiles.py) · [规划测试](../../tests/test_planning.py)
+解析器按基础层、选中层合并设置，同一个 Profile 只应用一次。每项设置支持强弱约束策略 `enforcement`（`required` / `best_effort` / `record_only`，缺省为 `required`），并在 `spec_index` 中保存继承后的有效策略，使子 Profile 收窄范围以及后续场景 `settings`、作者 `overrides` 覆盖时不会静默把 `best_effort` 提级为 `required`；若场景条件策略将该键标为 `record_only`，则同时把 `required` 与 `best_effort` 统一降级为 `record_only`。每个键只能有一个所属角色，声明的 `scope` 必须一致，重定义同一键必须保持 `unit`。上层重新声明约束但未给默认值时，已有值按新约束复核，保留原有值的来源。最终设置记录值、约束策略、有效来源及关联 Profile 版本，Profile 记录另有按应用顺序排列的描述符摘要。 [Profile 解析](../../xhyper_bench/planning/profiles.py) · [规划测试](../../tests/test_planning.py)
 
 ## `xhyper_bench.planning.slots`
 
@@ -73,4 +73,4 @@
 
 发布时，调用方把 `resolve_plan` 的新结果及按加载次序排列的扩展清单交给 `write_frozen_plan`。函数对含有 `extensions` 的内容进行规范 JSON 编码，本次编码在结尾包含一个换行字节。它计算 SHA-256，将结果加入 `content_sha256`，再次编码，原子发布完整文件。已有文件内容完全相同时重复发布成功，同一路径已有不同字节时会报冲突。
 
-读回时先通过严格 JSON 解析，再去除 `content_sha256` 字段并按相同编码重算摘要。因此只改动缩进或键顺序可以通过读回校验，而修改某个格的超时却沿用旧摘要会被拒绝。读回只校验计划内容，运行和检查命令随后另行加载并验证计划记录的扩展文件。扩展清单使用入口文件原始字节的 SHA-256。清单中的产物摘要则由目标在运行阶段核对。测试 `test_edited_plan_refused_before_execution` 与 `test_wrong_artifact_and_extension_drift` 分别覆盖计划被编辑、扩展变化及产物不符。[冻结文件](../../xhyper_bench/planning/frozen.py) · [规范 JSON 与原子发布](../../xhyper_bench/files.py) · [命令行测试](../../tests/test_cli.py)
+读回时先通过严格 JSON 解析，再去除 `content_sha256` 字段并按相同编码重算摘要。因此只改动缩进或键顺序可以通过读回校验，而修改某个格的超时却沿用旧摘要会被拒绝。读回只校验计划内容，运行和检查命令随后另行加载并验证计划记录的扩展文件：默认允许兼容主版本下的小改动并写入 `extension_drift` 审计事件，主版本不兼容、名称变更、移除版本或显式传入 `--strict-plugins` 时拒绝加载。扩展清单使用入口文件原始字节的 SHA-256。清单中的产物摘要则由目标在运行阶段核对。测试 `test_edited_plan_refused_before_execution` 与 `test_wrong_artifact_and_extension_drift` 分别覆盖计划被编辑、扩展变化及产物不符。[冻结文件](../../xhyper_bench/planning/frozen.py) · [规范 JSON 与原子发布](../../xhyper_bench/files.py) · [命令行测试](../../tests/test_cli.py)

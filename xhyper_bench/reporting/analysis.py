@@ -1,7 +1,8 @@
 """选择各计划内的参考变体并组织版本化报告。
 
 分析入口先从输入目录中取每个计划的最高有效修订。每个计划独立分类观测、
-计算覆盖率，并将拥有同一签名的观测交给估计器。报告同时保留输入的尝试和核验记录。
+计算覆盖率、提取扩展漂移审计记录，并将拥有同一签名的观测交给估计器。
+报告同时保留输入的尝试和核验记录。
 """
 import json
 from collections import defaultdict
@@ -12,6 +13,29 @@ from ..files import encoded
 from .coverage import summarize_coverage
 from .estimators import summarize_group
 from .observations import classify_observations
+
+
+def matches_reference_binding(plan_id, variant_id, sha, reference):
+    """按 variant_id、plan_id/variant_id 或至少 7 位的 artifact_sha256 前缀匹配计划变体。"""
+    if not reference:
+        return False
+    if reference in (variant_id, f"{plan_id}/{variant_id}"):
+        return True
+    return bool(sha and len(reference) >= 7 and sha.lower().startswith(reference.lower()))
+
+
+def extract_extension_drifts(snapshot):
+    """从快照事件表中提取按事件序号排序的 extension_drift 审计记录。"""
+    events = sorted(snapshot.get("events", []), key=lambda e: e.get("event_seq", 0))
+    return [
+        {
+            "event_seq": event.get("event_seq"),
+            "observed_at": event.get("observed_at"),
+            "drifts": event.get("drifts", []),
+        }
+        for event in events
+        if event.get("kind") == "extension_drift"
+    ]
 
 
 def _plan_report(snapshot, path, reference):
@@ -42,6 +66,7 @@ def _plan_report(snapshot, path, reference):
         "snapshot": str(path), "plan_sha256": snapshot["plan_sha256"], "variants": plan["variants"],
         "pairing": plan["pairing"], "analysis_set": plan.get("analysis_set", "primary"),
         "condition_policy": plan["condition_policy"], "reference": reference,
+        "extension_drifts": extract_extension_drifts(snapshot),
         "coverage": coverage, "variant_coverage": variant_coverage, "attempts": snapshot["attempts"],
         "observations": observations, "checks": snapshot["checks"],
         "groups": [summarize_group(json.loads(key), rows, plan["variants"], plan["pairing"], reference)
@@ -68,24 +93,30 @@ def report(directories: list[Path], reference: str | None = None) -> dict:
         raise ValueError("report requires a snapshot directory")
     snapshots = latest_snapshots(directories)
     references = []
-    for pid, (s, _) in snapshots.items():
-        for name, binding in s["plan"]["variants"].items():
-            if reference in (name, f"{pid}/{name}"):
+    for pid, (s, _) in sorted(snapshots.items()):
+        for name, binding in sorted(s["plan"]["variants"].items()):
+            sha = binding.get("artifact", {}).get("sha256")
+            if matches_reference_binding(pid, name, sha, reference):
                 references.append({"plan_id": pid, "variant_id": name,
-                                   "artifact_sha256": binding.get("artifact", {}).get("sha256")})
+                                   "artifact_sha256": sha})
     if reference and not references:
         raise ValueError(f"unknown reference {reference}")
     identities = {r["artifact_sha256"] for r in references}
-    if len(references) > 1 and (None in identities or len(identities) != 1):
+    same_plan_collision = len({r["plan_id"] for r in references}) != len(references)
+    if (len(references) > 1 and (None in identities or len(identities) != 1)) or same_plan_collision:
         return {"status": "ambiguous_reference", "reference_candidates": references, "plans": []}
     chosen = {r["plan_id"]: r["variant_id"] for r in references}
     results = [_plan_report(snapshot, path, chosen.get(pid))
                for pid, (snapshot, path) in sorted(snapshots.items())]
-    return {"schema_version": 1, "analysis_rules_version": 1, "status": "ok",
-            "scope": "within_plan", "independent_unit": "observed_target",
+    return {"schema_version": 1, "analysis_rules_version": 2, "status": "ok",
+            "scope": "within_plan",
+            "independent_unit": "declared_per_plan_or_metric_default_target_for_legacy",
             "selection": "authorized_first_attempts_with_complete_eligible_metric",
-            "paired_estimator": "median_across_targets_of_within_target_median_block_difference",
-            "independent_estimator": "difference_of_group_medians_after_within_target_median",
-            "cross_plan_comparison": "requires_verified_common_schedule_or_independent_sampling",
-            "uncertainty_method": "pairwise_sign_interval_assuming_independent_identically_distributed_targets",
+            "paired_estimator": "median_across_independent_units_of_paired_block_difference",
+            "independent_estimator": "difference_of_group_medians_across_independent_units",
+            "cross_plan_comparison": "supported_via_trend_command_for_semantically_aligned_series",
+            "uncertainty_method": (
+                "exact_sign_interval_and_hierarchical_bootstrap_95pct_"
+                "with_small_sample_exploratory_range_and_explicit_inference_scope"
+            ),
             "reference_candidates": references, "plans": results}

@@ -3,11 +3,19 @@
 验证器实现现行模式用到的结构关键字。新增模式约束时需要同步核对递归检查器，再扩展相应的输入测试。
 """
 import json
+import math
 import re
 from functools import lru_cache
 from pathlib import Path
 
 from .validation import JSON_TYPES, fail
+
+
+def _matches_type(value, kind):
+    """检查单个 JSON 值是否满足模式声明的类型（含 finite number，且严格排除 bool 冒充数值）。"""
+    if kind == 'number':
+        return type(value) in (int, float) and (type(value) is int or math.isfinite(value))
+    return type(value) is JSON_TYPES[kind]
 
 
 @lru_cache(maxsize=1)
@@ -45,7 +53,7 @@ def _validate(value, rule, path):
         fail(path, f"expected one of {rule['enum']!r}")
     if 'type' in rule:
         types = rule['type'] if isinstance(rule['type'], list) else [rule['type']]
-        if type(value) not in [JSON_TYPES[t] for t in types]:
+        if not any(_matches_type(value, t) for t in types):
             fail(path, f"expected {' or '.join(types)}")
     if 'oneOf' in rule and sum(all(k in value for k in branch['required'])
                                for branch in rule['oneOf']) != 1:

@@ -61,8 +61,9 @@ def _write_snapshot(snapshot, raw_root, staging):
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, dest)
 
-    sums = "".join(f"{file_digest(p)}  {p.relative_to(staging)}\n"
-                   for p in sorted(staging.rglob("*")) if p.is_file())
+    files = sorted((p.relative_to(staging).as_posix(), p)
+                   for p in staging.rglob("*") if p.is_file())
+    sums = "".join(f"{file_digest(p)}  {rel}\n" for rel, p in files)
     (staging / CHECKSUM_FILE).write_text(sums, encoding="utf-8")
     return sums.encode()
 

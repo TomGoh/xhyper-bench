@@ -5,6 +5,7 @@
 在完成文件摘要和行数检查后调用。
 """
 from ..files import encoded
+from ..measurements import is_sha256_hex, validate_clock_domain
 from .format import TABLES
 
 
@@ -63,6 +64,17 @@ def validate_links(snap):
         attempt_numbers.add(key)
         if type(attempt.get("authorized")) is not bool or type(attempt.get("completed")) is not bool:
             raise ValueError(f"invalid authorization or completion flag: {key}")
+        for unit_field in ("host_boot_id", "guest_instance_id"):
+            val = attempt.get(unit_field)
+            if val is not None and (not isinstance(val, str) or not val.strip()):
+                raise ValueError(f"invalid {unit_field} for {key}")
+        components = attempt.get("actual_artifact_components")
+        if components is not None and (
+            not isinstance(components, dict)
+            or any(not isinstance(k, str) or not k or not is_sha256_hex(v)
+                   for k, v in components.items())
+        ):
+            raise ValueError(f"invalid actual_artifact_components for {key}")
         if key[1] == 1 and attempt.get("retry_of") is not None:
             raise ValueError(f"first attempt has a retry parent: {key}")
         previous = attempts.get(attempt.get("retry_of"))
@@ -70,7 +82,14 @@ def validate_links(snap):
                             or previous["attempt_no"] >= key[1]):
             raise ValueError(f"invalid retry parent for {key}")
     measurements = set()
+    plan_id = snap["plan"].get("plan_id")
     for row in snap["metrics"]:
+        validate_clock_domain(
+            row.get("clock_domain"),
+            plan_id=plan_id,
+            attempt_id=row.get("attempt_id"),
+            metric_id=row.get("metric_id"),
+        )
         key = (row["attempt_id"], row["metric_id"], row["metric_version"],
                row.get("window"), row.get("observation_index", 0))
         if key in measurements:

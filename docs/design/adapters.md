@@ -4,14 +4,18 @@
 
 ## 适配器边界
 
+推荐平台适配器实现五阶段 `StagedAdapter` 协议，并可通过插件入口 `register(registry, *, state_root, inventory=None)` 接收运行期 `--inventory` 本地连接绑定；传统单步后端仍兼容 `OperationAdapter`（`apply` / `inspect`）。
+
 | 接口 | 输入、动作与返回 |
 | --- | --- |
-| 能力探测 | 接收已经解析的角色、目标、Profile 和用例要求。每项返回探测方法及版本、实际对象、能否使用、所需权限、时间和原始证据。区分“本配置不提供”“读取被拒绝”“尚未验证”。工具可执行、接口有权限、能从本次对象取得有效回执分别核对。会消耗启动或改变缓存的探测由执行器安排到相应尝试。 |
-| `apply(operation)` | 消费已落盘的操作意图、请求内容散列、资源所有者和代次，执行设置、启动、负载、正常关机或恢复。返回目标原生任务号、进程实例、请求回执及实际生效状态中已经能确认的部分。对不能去重的设备操作只发一次。收到“发送成功”可推进到等回执阶段。 |
-| `inspect(operation)` | 只读查询原操作。按设备/工作机稳定标识、Boot ID、实际任务或 VM 实例和观察窗口恢复关联。已确定发生、已证明未执行、仍在运行与无法归属有不同后续动作。连接恢复时先查询旧现场。 |
-| `collect(attempt_id, cursor)` | 从本轮串口、系统日志、目标响应、进程采样或作业输出读取增量，返回原始字节及定位、来源代次、下一游标、漏采或日志轮转区间。重新读取相同范围保留同一证据身份。遇到轮转、重启或解析失败时保留原文和断点。 |
+| `probe(slot)` | 只读探测已解析角色、目标身份、产物与多组件摘要（`actual_artifact_components`，跨阶段不可逆追踪并透传）、当前能力、`host_boot_id` / `guest_instance_id` 与环境事实。CLI `inspect` 按 `(adapter, target_id, variant_id, artifact_sha256, case_id, case_version, profiles, components)` 去重调用；执行引擎在提交 `issued` 前先探测，失败保持 `prepared`/`waiting` 不耗预算。 |
+| `apply_preset(operation, before)` | 按 Profile 的 `required` / `best_effort` / `record_only` 规则应用预设、回读验证并执行可选校准短测；调用 `prepare` 前即落盘本地 WAL，并通过引擎注入的 `set_checkpoint(fn)` 深度合并嵌套 `applied`、保留首次记录的 `previous` 且不被终态 `{ready: True}` 抹除（`finally` 保证 `set_checkpoint(None)`），敏感本地环境变量隔离存放于 `0o600` 的 `receivers/<op_id>/private_env.json`（账本与报告仅留 `env_keys` 与符号化恢复结果）；受主线程 `SIGALRM` 的 `stage_timeouts.preset_s` 约束。 |
+| `run_case(operation, preset_state)` | 消费已落盘的操作意图、载荷散列、资源代次与 `timeout_s`，在隔离作用域内运行正式负载，校验请求绑定（`plan_id`/`attempt_id`/`operation_id`/`payload_sha256`）及严格 `bool` 的 `ready`/`completed`，返回启动状态、观察终点、退出状态与运行期检查行。 |
+| `collect(operation, run_result, preset_state)` | 无论成功、超时或错误均采集指标、检查行与原始证据；支持直接交付本地文件 `Path` 由引擎在 `cleanup_and_restore` 之前即分块流式落入 `raw/`（避免大 trace、串口日志常驻内存或被清理删除），跨阶段同键异内容证据按 `<stage>/<key>` 命名并改写 `evidence_refs`，省略 `evidence_refs` 的指标仅默认绑定测量阶段证据（无则为空列表 `[]`）；受 `stage_timeouts.collect_s` 约束。 |
+| `cleanup_and_restore(operation, preset_state, run_result)` | 在每次尝试的 `finally` 与控制端崩溃后的 Slot 边界恢复中必达执行：清理残留进程/VM/TAP、按前值还原预设并检测第三方改写；已产生副作用时，缺失/空/非字典清理返回规范为 `held_unknown`，任意 `mismatch`/`fail` 恢复检查阻止 `verified`（降级为 `held_unknown`），重复回放相同 `held_unknown` 恢复保持幂等；受 `stage_timeouts.cleanup_s` 约束。 |
+| 可选 `open_session` / `close_session` | 由调度器在取得整个连续会话的固定资源并集独占 `claims`（后续格不收缩，向 `open_session` 传入 `slot` 深拷贝）后按 `(block_id, variant_id)` 打开并在同区组变体的连续格间复用启动/设备会话，跨格保持资源占用直至 `close_session` 确认完成；若 `close_session` 失败或崩溃未确认，保持占用（`held_unknown`/`draining`）。 |
 
-控制端持有 `plan_id → block_id → slot_id → attempt_id`，每格还带 `variant_id`、`case_id` 及用例版本。每个逻辑动作有唯一 `operation_id`，查询或重读同一动作的回执沿用原标识。源日志如果没有这些字段，适配器保存**怎样把原生标识关联到操作**，例如管理器持有的 VM 名称/CID、子进程 PID 与启动时刻、同一串口流的偏移或本轮挑战值。记录观察者、事件主体、资源和时钟域。接收端无法区分两个启动请求时，账本保留未确认归属并暂时占用相应资源。 [执行协议](execution.md)
+控制端持有 `plan_id → block_id → slot_id → attempt_id`，每格还带 `variant_id`、`instance_id`、`case_id` 及用例版本。每个逻辑动作有唯一 `operation_id` 并冻结其 `adapter_protocol`（`staged`/`legacy`，恢复时协议不匹配则以 `protocol_mismatch` 保持挂起），查询或恢复同一动作沿用原标识。源日志如果没有这些字段，适配器保存**怎样把原生标识关联到操作**，例如管理器持有的 VM 名称/CID、子进程 PID 与启动时刻、同一串口流的偏移或本轮挑战值。记录观察者、事件主体、资源和时钟域。有限 `stage_timeouts` 要求主线程 `SIGALRM`（非主线程抛出 `StageTimeoutUnsupportedError`），返回后复核 `deadline_ns` 防止吞掉 `TimeoutError` 并保留/恢复外层 `ITIMER_REAL` 间隔。接收端无法区分两个启动请求或清理未确认时，账本保留 `held_unknown` 并继续占用相应资源。 [执行协议](execution.md)
 
 首版将条件写入 `checks.jsonl`，按用例、角色、目标、阶段、时间窗口和受影响指标引用。以下示例使用 `must_match`、`allowed_to_vary` 和 `record_only`。适配器提供原值和证据，报告器根据指标定义确定比较资格。校准只验证环境与采集能力，候选路径变慢时仍记录原始时延。
 

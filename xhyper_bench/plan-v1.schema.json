@@ -25,7 +25,7 @@
     },
     "overrides": {
       "type": "object", "propertyNames": {"$ref": "#/$defs/name"},
-      "additionalProperties": {"type": ["boolean", "integer", "string", "array"]}
+      "additionalProperties": {"type": ["boolean", "integer", "number", "string", "array"]}
     },
     "condition_policy": {
       "type": "object", "propertyNames": {"$ref": "#/$defs/name"},
@@ -46,10 +46,12 @@
       "items": {
         "type": "object", "additionalProperties": false, "required": ["case_id", "case_version"],
         "properties": {
+          "instance_id": {"$ref": "#/$defs/name"},
           "case_id": {"$ref": "#/$defs/name"},
           "case_version": {"type": "integer", "minimum": 1},
           "parameters": {"type": "object"},
-          "timeout_s": {"type": "integer", "minimum": 1}
+          "timeout_s": {"type": "integer", "minimum": 1},
+          "stage_timeouts": {"$ref": "#/$defs/stage_timeouts"}
         }
       }
     },
@@ -66,10 +68,21 @@
       }
     },
     "pairing": {"enum": ["independent", "paired"]},
+    "independent_unit": {"enum": ["target", "block", "host_boot", "guest_instance"]},
     "analysis_set": {"enum": ["primary", "diagnostic"]},
-    "max_attempts_per_slot": {"type": "integer", "minimum": 1}
+    "max_attempts_per_slot": {"type": "integer", "minimum": 1},
+    "stage_timeouts": {"$ref": "#/$defs/stage_timeouts"}
   },
   "$defs": {
-    "name": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*$"}
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*$"},
+    "stage_timeouts": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "probe_s": {"type": "integer", "minimum": 1},
+        "preset_s": {"type": "integer", "minimum": 1},
+        "collect_s": {"type": "integer", "minimum": 1},
+        "cleanup_s": {"type": "integer", "minimum": 1}
+      }
+    }
   }
 }

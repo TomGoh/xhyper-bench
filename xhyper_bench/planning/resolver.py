@@ -38,7 +38,8 @@ def resolve_plan(author: dict, inventory: dict, registry: Registry) -> dict:
     return copy.deepcopy(dict(
         schema_version=1, plan_id=str(uuid.uuid4()), scenario=scenario.name,
         scenario_sha256=descriptor_digest(scenario.descriptor), analysis_set=scenario.analysis_set,
-        pairing=author['pairing'], condition_policy=scenario.condition_policy, observers=scenario.observers,
+        pairing=author['pairing'], independent_unit=scenario.independent_unit,
+        condition_policy=scenario.condition_policy, observers=scenario.observers,
         variants=variants, cases=[case.record for case in cases],
         max_attempts_per_slot=author.get('max_attempts_per_slot', 1), slots=slots,
     ))

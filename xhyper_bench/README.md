@@ -15,7 +15,7 @@ Python 包按阶段交接三种数据：规划阶段交付冻结的计划字典�
 | [执行引擎](../docs/modules/engine.md) | `engine` 的公开入口及 controller、store、scheduler、attempts、operations、receipts、evidence。哪一步取得资源、发出请求、保存证据和解除占用？ |
 | [本地接收端](../docs/modules/local.md) | `local` 的公开入口及 `__main__`、adapter、protocol、supervisor、worker。哪个进程拥有观察窗口、进程组和最终回执？ |
 | [快照与证据导出](../docs/modules/export.md) | `export` 的公开入口及 format、links、reader、writer、publication。如何从账本修订得到可校验的文件集合？ |
-| [离线报告](../docs/modules/reporting.md) | `reporting` 的公开入口及 observations、coverage、estimators、analysis。哪些条件进入分组，如何区分覆盖率、估计值和不确定性？ |
+| [离线报告](../docs/modules/reporting.md) | `reporting` 的公开入口及 observations、coverage、estimators、trends、analysis。哪些条件进入分组，如何计算分层自助法区间、作用域与跨计划趋势？ |
 | [示例与测试设计](../docs/modules/fixtures.md) | 本地示例插件以及规划、执行、命令行、报告四组测试。如何验证插件扩展、运行恢复、快照完整性与比较口径？ |
 
 ## 供调用者使用的入口

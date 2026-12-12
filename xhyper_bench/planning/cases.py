@@ -5,8 +5,26 @@
 import copy
 from dataclasses import dataclass
 
+from .scenario import INDEPENDENT_UNITS
 from .schema import validate_suite_cases
 from .validation import checked_value, descriptor_digest, fail, lookup, positive_integer, string_list
+
+STAGE_TIMEOUT_KEYS = ('probe_s', 'preset_s', 'collect_s', 'cleanup_s')
+
+
+def _stage_timeouts(sources, path):
+    """合并并校验可选的分阶段超时配置（probe_s / preset_s / collect_s / cleanup_s）。"""
+    merged = {}
+    for raw in sources:
+        if raw is None:
+            continue
+        if not isinstance(raw, dict):
+            fail(path, 'expected stage_timeouts mapping')
+        for key, val in raw.items():
+            if key not in STAGE_TIMEOUT_KEYS:
+                fail(f'{path}.{key}', f'expected one of {STAGE_TIMEOUT_KEYS!r}')
+            merged[key] = positive_integer(val, f'{path}.{key}')
+    return merged
 
 
 def _parameters(specs, values, path):
@@ -65,6 +83,8 @@ def _metrics(specs, scenario_roles, path):
             fail(f'{metric_path}.role', 'role outside scenario')
         if 'window' in desc and (not isinstance(desc['window'], str) or not desc['window']):
             fail(f'{metric_path}.window', 'expected named window')
+        if 'independent_unit' in desc and desc['independent_unit'] not in INDEPENDENT_UNITS:
+            fail(f'{metric_path}.independent_unit', f'expected one of {INDEPENDENT_UNITS!r}')
     return copy.deepcopy(specs)
 
 
@@ -104,13 +124,14 @@ def resolve_cases(author, scenario, registry):
         validate_suite_cases(cases)
     else:
         cases = author['cases']
-    expanded, seen_cases = [], set()
+    expanded, seen_instances = [], set()
     for i, selection in enumerate(cases):
         path = f'cases[{i}]'
         case_id, version = selection['case_id'], selection['case_version']
-        if case_id in seen_cases:
-            fail(path, f'duplicate case_id {case_id!r}')
-        seen_cases.add(case_id)
+        instance_id = selection.get('instance_id', case_id)
+        if instance_id in seen_instances:
+            fail(path, f'duplicate instance_id {instance_id!r}')
+        seen_instances.add(instance_id)
         case = lookup(registry.cases, (case_id, version), path)
         if 'scenarios' in case and scene_name not in case['scenarios']:
             fail(path, f'{case_id!r} is incompatible with scenario {scene_name!r}')
@@ -118,9 +139,16 @@ def resolve_cases(author, scenario, registry):
         if not set(required_roles) <= set(roles):
             fail(path, f'incompatible case roles {sorted(set(required_roles) - set(roles))}')
         lookup(registry.adapters, case['adapter'], f'{path}.adapter')
-        inputs = {**scene.get('parameters', {}).get(case_id, {}), **selection.get('parameters', {})}
+        inputs = {**scene.get('parameters', {}).get(case_id, {}),
+                  **scene.get('parameters', {}).get(instance_id, {}),
+                  **selection.get('parameters', {})}
         timeout = selection.get('timeout_s', case.get('timeout_s'))
+        stage_timeouts = _stage_timeouts(
+            (case.get('stage_timeouts'), author.get('stage_timeouts'), selection.get('stage_timeouts')),
+            f'{path}.stage_timeouts',
+        )
         record = dict(
+            instance_id=instance_id,
             case_id=case_id,
             case_version=version,
             parameters=_parameters(case.get('parameters', {}), inputs, f'{path}.parameters'),
@@ -130,5 +158,7 @@ def resolve_cases(author, scenario, registry):
             metrics=_metrics(case.get('metrics', {}), roles, f'{path}.metrics'),
             case_sha256=descriptor_digest(case),
         )
+        if stage_timeouts:
+            record['stage_timeouts'] = stage_timeouts
         expanded.append(ResolvedCase(case, record))
     return expanded

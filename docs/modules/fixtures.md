@@ -8,16 +8,17 @@ uv run --locked python -W error -m unittest discover -s tests
 
 ## `examples.local.plugin`
 
-`register` 提供一套能直接运行的扩展定义。场景 `fixture` 只有 `host` 角色，`fixture-linux` Profile 将 `host.mode` 设为 `check`，逻辑目标 ID 为 `local-fixture`。`smoke` 套件包含版本 1 的 `fixture.read`。作者计划把同一产物分别命名为 `reference` 和 `repeat`，按正反两种顺序生成四个格。这样既能检查换序和配对，也有可预先计算的正确结果。[插件源码](../../examples/local/plugin.py) · [计划](../../examples/local/plan.json) · [清单](../../examples/local/inventory.json)
+`register` 提供一套能直接运行的扩展定义。场景 `fixture` 只有 `host` 角色，`fixture-linux` Profile 将 `host.mode`（`required`）设为 `check`、将 `host.tuning`（`best_effort`）设为 `optimal`，逻辑目标 ID 为 `local-fixture`。`smoke` 套件包含版本 1 的 `fixture.read`（带正整数参数 `repeat`，默认 1）。作者计划把同一产物分别命名为 `reference` 和 `repeat`，按正反两种顺序生成四个格。这样既能检查换序和配对，也有可预先计算的正确结果。[插件源码](../../examples/local/plugin.py) · [计划](../../examples/local/plan.json) · [清单](../../examples/local/inventory.json)
 
 | 钩子 | 从哪里取值 | 如何观察结果 |
 | --- | --- | --- |
-| `probe` | 读取当前进程的模式环境变量和主机名，计算常量 `PAYLOAD` 原始字节的 SHA-256。 | `inspect` 或执行前检查可看到目标 ID、产物身份和环境事实。 |
-| `prepare` | 读取冻结计划格中 host 角色的 `host.mode` 设置。 | 工作进程环境中的 `XHYPER_FIXTURE_MODE` 供同一进程再次探测。 |
-| `calibrate` | 在接收端为本次操作创建的工作目录写入并读回 `smoke.bin`。 | 在正式测量前记录 `host.io_smoke` 的布尔值和状态。 |
-| `exercise` | 计算固定字节串的长度，含末尾换行共 21 字节。 | 每格获得 `payload.bytes = 21 B` 点观测和一行标准输出，A/A 配对的差值为零。 |
+| `probe` | 读取当前进程的 `XHYPER_FIXTURE_MODE`、`XHYPER_FIXTURE_TUNING` 与主机名，计算常量 `PAYLOAD` 原始字节的 SHA-256。 | `inspect` 或执行前检查可看到目标 ID、产物身份和环境事实。 |
+| `prepare` | 在控制端 `apply_preset` 内读取冻结计划格中 host 角色的 `host.mode` 设置，写入进程环境变量并返回前值字典。 | 适配器先写 WAL（`prepare_entered=True, prepare_completed=False`），再把环境变量前值与新值仅存于本机 `0o600` 的 `private_env.json`，供后续回读与工作子进程隔离透传。 |
+| `calibrate` | 在临时目录（`TemporaryDirectory`）写入并读回 `smoke.bin`，随即清理临时目录。 | 在正式测量前记录 `host.io_smoke` 的布尔值和状态。 |
+| `exercise` | 在独立进程组的工作子进程中计算固定字节串长度（按参数 `repeat` 乘以次数，默认 21 字节）。 | 每格获得 `payload.bytes = 21 B` 点观测和一行标准输出，A/A 配对的差值为零。 |
+| `restore` | 接收 `slot` 与 `applied` 字典，在 `cleanup_and_restore` 阶段核验并确认预设还原状态。 | 返回 `cleanup_state` 与可选 `restore` 窗口检查行；环境变量已由适配器按本机私有记录自动还原。 |
 
-示例中发生的文件读写属于校准，正式指标测量的是常量字节数。拓展到实际平台时，插件须按自己的产物、目标与工作负载定义这些钩子。产物 SHA-256 与插件入口文件 SHA-256 各有用途。修改这个插件的注释也会改变入口指纹，继续使用原冻结计划需要其对应版本的入口文件。用修改后的插件开始一份新实验时，应重新运行 `plan`。[冻结文件设计](planning.md) · [扩展开发指南](../extensions.md)
+示例中发生的文件读写属于校准，正式指标测量的是常量字节数。拓展到实际平台时，插件须按自己的产物、目标与工作负载定义这些钩子。产物 SHA-256 与插件入口文件 SHA-256 各有用途：插件声明 `EXTENSION_NAME` 与 `EXTENSION_VERSION` 后，默认情况下入口字节的小幅改动或注释编辑会写入 `extension_drift` 审计事件而不阻塞 `resume`，仅在主版本号不兼容、名称变更、移除版本或显式传入 `--strict-plugins` 时拒绝加载。用修改后的插件开始一份新实验时，应重新运行 `plan`。[冻结文件设计](planning.md) · [扩展开发指南](../extensions.md)
 
 ## `tests.test_planning`
 
@@ -41,4 +42,4 @@ uv run --locked python -W error -m unittest discover -s tests
 
 命令行测试每次建立独立临时目录、复制示例插件，再以真实 Python 子进程调用 `plan`、`inspect`、`run`、`resume`、`export` 和 `report`。测试根据退出码选择读取 JSON 或诊断文本。完整流程核对四格的观测均可比、`inspect` 后未产生状态目录，以及移除插件后仍能读取导出。将原始标准输出改写后，再次报告必须检出损坏。[命令行测试源码](../../tests/test_cli.py)
 
-测试通过追加临时钩子制造可观察的时序差异。准备超过用例时限时，短用例仍能完成。正式用例超时则留下已开始、到期结束的记录。另一个测试让工作进程先向外部文件追加一次调用记录并等待放行，随后终止控制端，待本地回执写完后恢复。最终要同时看到一个完成的格、一次尝试和一行调用记录。独立测试还从另一个扩展注册新场景、Profile、用例和套件，再验证其观测能进入报告。这些用例覆盖从扩展入口到最终结果的公共接口。[CLI 分派](../../xhyper_bench/cli.py) · [本地适配器](../../xhyper_bench/local/adapter.py)
+测试通过追加临时钩子制造可观察的时序差异与崩溃边界。准备超过用例时限时，短用例仍能完成；正式用例超时则留下已开始、到期结束的记录；`prepare_timeout_s` 拦截慢准备并阻断中途篡改插件的工作子进程。崩溃恢复测试覆盖两类硬中断：控制端在第一格运行中途被强制终止后，`resume` 在 Slot 边界终止残留子进程组、还原外部预设文件，将该次受污染的尝试记为 `interrupted`（不计分）并继续完成其余三格；`prepare` 写入设备文件后直接 `os._exit(37)` 绕过 `finally` 时，`resume` 依据进入前 WAL 持久化记录调用 `restore` 还原文件，或在缺少 `restore` 时保持 `held_unknown` 而绝不误判为 `not_needed`。此外还验证了 `best_effort` 降级与同用例多参数 `instance_id` 及 `trend --format markdown`、延迟 `held_unknown` 恢复、第三方改写环境变量标 `partial`、`0o600` `private_env.json` 零敏感值泄漏、非空 `applied` 缺 `restore` 或 `restore` 检查行含 `fail` 拒绝返回 `verified`、`/proc` 权限受限时 `kill_recorded_worker` 返回 `held_unknown`，以及 `--inventory` 透传与外部第二扩展注册。这些用例覆盖从扩展入口到最终结果的公共接口。[CLI 分派](../../xhyper_bench/cli.py) · [本地适配器](../../xhyper_bench/local/adapter.py)

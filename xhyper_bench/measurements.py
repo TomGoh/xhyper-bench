@@ -1,13 +1,53 @@
-"""执行和报告共用的观测数值约束。
+"""执行和报告共用的观测数值与公共字段约束。
 
-kind 确定 value、lower、upper 的组合。实时回执与已有快照各自决定如何读取缺失字段，再用同一规则验证数值。单位、指标版本、采样覆盖和公平性由上层核对。
+kind 确定 value、lower、upper 的组合。实时回执与已有快照各自决定如何读取缺失字段，再用同一规则验证数值、时钟域与组件摘要格式。单位、指标版本、采样覆盖和公平性由上层核对。
 """
 
 import math
+import re
+
+SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def is_sha256_hex(value):
+    """判断值是否为 64 位小写十六进制 SHA-256 摘要字符串。"""
+    return isinstance(value, str) and bool(SHA256_HEX_RE.fullmatch(value))
+
+
+def validate_clock_domain(value, *, plan_id=None, attempt_id=None, metric_id=None):
+    """校验可选的 clock_domain 字段必须为 None 或非空字符串。
+
+    Args:
+        value: 指标行中的 clock_domain 字段值。
+        plan_id: 可选计划标识，用于生成可定位的错误消息。
+        attempt_id: 可选尝试标识，用于生成可定位的错误消息。
+        metric_id: 可选指标标识，用于生成可定位的错误消息。
+
+    Returns:
+        合法的原值（None 或非空字符串）。
+
+    Raises:
+        ValueError: clock_domain 非 None 且不是非空字符串。
+    """
+    if value is None:
+        return None
+    if isinstance(value, str) and value.strip():
+        return value
+    parts = []
+    if plan_id is not None:
+        parts.append(f"plan={plan_id}")
+    if attempt_id is not None:
+        parts.append(f"attempt={attempt_id}")
+    if metric_id is not None:
+        parts.append(f"metric={metric_id}")
+    context = f" ({', '.join(parts)})" if parts else ""
+    raise ValueError(f"invalid clock_domain{context}: {value!r}")
 
 
 def _number(value):
     """判断该值是否为可参与观测的有限 Python 整数或浮点数，布尔值单独排除。
+
+    Python 整数本身恒为精确有限值，避免经由 float 转换导致大整数（如 10**400）触发 OverflowError。
 
     Args:
         value: 待检的标量。
@@ -15,7 +55,7 @@ def _number(value):
     Returns:
         类型和有限性都满足时为 True。
     """
-    return type(value) in (float, int) and math.isfinite(value)
+    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def validate_values(kind, value, lower, upper, metric_id):
