@@ -1,0 +1,39 @@
+name: CI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Linux / Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.14"]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          python-version: ${{ matrix.python }}
+          enable-cache: false
+
+      - name: Install the locked project
+        run: uv sync --locked --no-editable
+
+      # Run outside the checkout so missing package files cannot be masked by the source tree.
+      - name: Test the installed CLI and Python package
+        working-directory: ${{ runner.temp }}
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH"
+          python --version
+          xhyper-bench --help
+          python -B -W error -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v

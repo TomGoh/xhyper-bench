@@ -1,5 +1,7 @@
 # xhyper-bench
 
+[![CI](https://github.com/TomGoh/xhyper-bench/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/TomGoh/xhyper-bench/actions/workflows/ci.yml)
+
 xhyper-bench 用同一份实验计划测量一个或多个系统版本。计划声明哪些条件必须一致，后端在运行时回读目标、产物和配置，报告把每个差值关联到实际观测、尝试与原始证据。参考版本在生成报告时选择，同一次采集可以回答不同的比较问题。
 
 项目服务于两类实验。实机实验要比较麒麟 100 上 pKVM 和 XHyper 运行同配置 Guest 的表现；提交实验要在受控 QEMU 环境中比较多个 XHyper 构建，包括从 Primary Linux Host 启停 Secondary Guest 的路径。**目前可直接运行的是 Linux 本地进程后端和 A/A 示例**。实机与 QEMU 的执行后端仍处于设计阶段。冻结 ISO 可以作为某份实机清单的输入，其他实验可以绑定各自的产物。 [实机方案](docs/pd2508-baseline.md) · [QEMU 方案](docs/qemu-xhyper-baseline.md)
@@ -24,8 +26,10 @@ xhyper-bench 用同一份实验计划测量一个或多个系统版本。计划�
 
 ```sh
 uv sync --locked
-uv run --locked python -m unittest discover -s tests
+uv run --locked python -B -W error -m unittest discover -s tests
 ```
+
+[GitHub Actions](.github/workflows/ci.yml) 在每次推送和拉取请求更新时运行，也可以手动触发。工作流在 Ubuntu 上分别使用 Python 3.10 和 3.14 安装项目，从源码目录外检查命令行入口并运行全量测试。测试使用本地示例和临时文件，无需连接 QEMU 工作机或实机。
 
 本地 A/A 示例把 `reference` 和 `repeat` 绑定到同一目标、同一产物和同一用例，第二轮交换顺序。指标 `payload.bytes` 取自已知字节串的长度，预期四次都是 **21 B**。准备阶段另外写入并读回一个探测文件，为 `host.io_smoke` 条件提供证据。 [作者计划](examples/local/plan.json) · [本地清单](examples/local/inventory.json) · [插件实现](examples/local/plugin.py)
 
