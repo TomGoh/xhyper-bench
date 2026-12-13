@@ -48,3 +48,26 @@ Primary 需提供 `/sbin/crosvm`、`/guest/Image`、`/guest/initrd-shell.img` �
 [干扰条件](../../xhyper_bench/qemu/lifecycle.py)包括无 Guest、空闲、单线程计算、64 MiB 内存遍历和持续启停。空闲条件在命令边界两次请求响应。计算和内存负载在 Guest 内用计数器确认两次采样之间有进展，计数分别以 4096 次整数递推和 4096 字节范围内的逐缓存行读写为一个批次。持续启停先完成预热，至少一次完整的关闭与重建后仍须观察到 Host 命令在运行。过短的工作量会被拒绝。所有条件只汇总 Primary 工作量的实际成绩。
 
 [工作机协议测试](../../tests/qemu/test_worker.py)运行一个假的串口子进程。[控制程序测试](../../tests/qemu/test_worker_control.py)以本机编译器构建 Primary 端并注入脚本化 VMM，验证状态和计时协议。两者均不启动真实虚拟机。
+
+## 制作可复验的测试 initrd
+
+[打包工具](../../tools/benchmarks/prepare-initrd.sh) 使用 Python 3 标准库和 GNU `readelf`，不需要 root。输入为可信的、经 gzip 压缩的单个 `newc` 归档。它保留既有记录的元数据和内容，按固定顺序加入工具，重新生成时间戳为零的 gzip 流。原有设备节点和符号链接均不在工作机上展开。输出路径须尚不存在。
+
+以下命令在项目根目录执行。提前设置 `BASE_INITRD`、`HOST_UAPI` 与 `OUT`，分别指向原始 Host initrd、对应内核导出的用户态头文件和独立输出目录。
+
+```sh
+mkdir -p "$OUT"
+make -C probes/linux CC=aarch64-linux-gnu-gcc XHYPER_UAPI="$HOST_UAPI"
+CC=aarch64-linux-gnu-gcc tools/benchmarks/build.sh "$OUT/tools"
+aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -static -pthread \
+    probes/guest-control/main.c -o "$OUT/bench-guest-control"
+tools/benchmarks/prepare-initrd.sh --base "$BASE_INITRD" \
+    --probe probes/linux/xhb-probe --tools "$OUT/tools" \
+    --guest-control "$OUT/bench-guest-control" --out "$OUT/host-initrd.img"
+```
+
+- `--probe` 安装为 `/usr/bin/xhb-probe`，详见[微基准说明](linux-probes.md)。
+- `--tools` 可省略。传入[构建脚本](../../tools/benchmarks/build.sh)的输出根目录时，工具核验并安装 `opt/xhyper-bench/SHA256SUMS` 列出的程序。保存构建脚本的源文件锁和编译器记录以供复验。
+- `--guest-control` 可省略。提供时，原始归档须自带静态 crosvm、`guest/Image` 和 `guest/initrd-shell.img`。打包工具同时更新两层 initrd，检查新增程序和 crosvm 均为静态 AArch64 小端 ELF 可执行文件。仅做 Host 测试可省略此选项，原有 Guest 内容保持不变。
+
+同一组有无 Guest 对照应使用同一份完整的测试 initrd，只有启动条件变化。将输出及其 SHA-256 纳入对应构建清单。更新任意工具后重新生成清单并展开计划。
