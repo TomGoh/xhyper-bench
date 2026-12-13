@@ -99,7 +99,7 @@ def _execute(request, directory, event, raw, result):
         event(kind, **placement)
         if cpus is not None:
             masks = placement["threads"]
-            if str(child.pid) not in masks or any(not mask or set(mask) - set(cpus) for mask in masks.values()):
+            if str(child.pid) not in masks or any(set(mask) != set(cpus) for mask in masks.values()):
                 raise ProtocolError("emulator_affinity_changed")
 
     try:

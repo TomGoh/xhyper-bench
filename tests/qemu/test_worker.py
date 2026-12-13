@@ -142,6 +142,18 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result["reason_code"], "emulator_affinity_changed")
         self.assertEqual(result["cleanup_state"], "verified")
 
+    def test_narrowed_mask_is_also_drift(self):
+        cpus = sorted(os.sched_getaffinity(0))[:2]
+        if len(cpus) < 2:
+            self.skipTest("need two CPUs")
+        self.request["cpus"] = cpus
+        def narrowed(pid):
+            return {"threads": {str(pid): cpus, "vcpu": cpus[:1]}}
+        with patch("xhyper_bench.qemu.worker._machine", side_effect=narrowed):
+            result = run(self.request, self.root)
+        self.assertFalse(result["completed"])
+        self.assertEqual(result["reason_code"], "emulator_affinity_changed")
+
     def test_unconfirmed_stop_retains_claims(self):
         with patch("xhyper_bench.local.supervisor.kill_recorded_worker", return_value="held_unknown"):
             result = run(self.request, self.root)

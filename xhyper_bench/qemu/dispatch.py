@@ -61,7 +61,7 @@ def _run_monitored(request, directory, claim):
                 if isolation.other_emulators(claim, pid):
                     issues.add("other_emulator")
                 for t in (Path("/proc") / str(pid) / "task").iterdir():
-                    if not os.sched_getaffinity(int(t.name)).issubset(cpus):
+                    if os.sched_getaffinity(int(t.name)) != set(cpus):
                         issues.add("affinity_drift")
             except (FileNotFoundError, ProcessLookupError):
                 continue
@@ -78,8 +78,11 @@ def _run_monitored(request, directory, claim):
         monitor.join()
     after = environment.snapshot(cpus)
     assessment = environment.assess(before, after)
-    if claim_for(request) != claim:
-        issues.add("changed.partition")
+    try:
+        if claim_for(request) != claim:
+            issues.add("changed.partition")
+    except (OSError, ValueError):
+        issues.add("lost.partition")
     assessment["unknown"] = sorted(unknown.union(assessment["unknown"]))
     if isolation.other_emulators(claim):
         issues.add("other_emulator")
@@ -101,7 +104,7 @@ def execute(request, directory):
         raise ValueError("expected absolute bundle and emulator paths")
     actual, argv = bundle_identity(root, binary)
     expected = request["slot"]["artifact"]
-    if any(actual[k] != expected[k] for k in actual):
+    if actual != {k: expected.get(k) for k in ("sha256", "components", "commits")}:
         raise ValueError("worker artifact mismatch")
     dispatch = {}
     launcher = binary

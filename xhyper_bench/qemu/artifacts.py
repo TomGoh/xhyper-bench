@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import mmap
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -65,7 +66,6 @@ def bundle_identity(bundle, executable):
 def inventory(bundles, executable, *, cpus=None, mode="exclusive"):
     """仅保存本机路径到 inventory。冻结计划只携带工作机和产物身份。"""
     binary = Path(executable).resolve(strict=True)
-    import os
     allocation = isolation.reservation(sorted(os.sched_getaffinity(0)) if cpus is None else cpus, mode)
     config = dict(runner="local", executable=str(binary), cpus=allocation["cpus"], isolation=mode)
     target = dict(stable_id=machine_id(config), platform=platform.machine(), os="linux",

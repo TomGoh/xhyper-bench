@@ -30,6 +30,12 @@ def _verified_result(request, directory):
     if (set(files) != set(_FILES) | {"result.json"}
             or result["evidence_sha256"] != {name: sha256(files[name]) for name in _FILES}):
         raise ValueError("missing or changed worker evidence")
+    launch = read_json(files["launch.json"])
+    if (launch["code_sha256"] != request["code_sha256"] or launch["worker_id"] != request["worker_id"]
+            or launch["components"] != artifact["components"] or launch["placement"] != request["placement"]
+            or launch["claim"]["cpus"] != request["cpus"] or launch["claim"]["mode"] != request["isolation"]
+            or digest(encoded(launch["normalized"])) != artifact["components"]["launch"]):
+        raise ValueError("worker launch differs from request")
     if type(result["completed"]) is not bool:
         raise ValueError("invalid completion")
     return result
@@ -145,16 +151,17 @@ class QemuAdapter:
                             verification="pending_worker")
             target = machine_id(self.config)
             actual, _ = bundle_identity(Path(settings["bundle"]), settings["executable"])
-            matches = all(actual[k] == slot["artifact"][k] for k in actual)
+            matches = actual == {k: slot["artifact"].get(k) for k in ("sha256", "components", "commits")}
             return dict(ready=matches and target == slot["target_id"], actual_target_id=target,
                         actual_artifact_sha256=actual["sha256"], actual_artifact_components=actual["components"])
         except (OSError, KeyError, TypeError, ValueError):
-            return dict(ready=False, reason_code="invalid_qemu_inventory")
+            return dict(ready=False, actual_target_id=None if self.pool else machine_id(self.config),
+                        reason_code="invalid_qemu_inventory")
 
     def apply_preset(self, operation, before):
         slot = operation["slot"]
         if not before["ready"]:
-            return dict(ready=False, reason_code="qemu_preflight_mismatch")
+            return dict(ready=False, reason_code=before.get("reason_code", "qemu_preflight_mismatch"))
         if descriptor_digest(cases.descriptor(slot["case_id"])) != slot["case_sha256"]:
             return dict(ready=False, reason_code="workload_definition_changed")
         settings = self._settings(slot)

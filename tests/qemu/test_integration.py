@@ -167,3 +167,31 @@ class Integration(unittest.TestCase):
         self.assertEqual(result["attempts"][0]["observation_end"], "interrupted")
         self.assertFalse(result["metrics"])
         self.assertIn("console.log", [Path(row["path"]).name for row in result["evidence"]])
+
+    def test_metadata_missing_after_authorization_retains_worker(self):
+        op = str(uuid4())
+        directory = self.root / "orphan"
+        identity = directory / "qemu-process"
+        identity.mkdir(parents=True)
+        (identity / "started.json").write_text("{}")
+        claim = dict(mode="exclusive", cpus=[0])
+        self.assertTrue(isolation.acquire(op, claim, isolation.owner(directory)))
+        self.assertEqual(dispatch.stop(directory, op, .1), "held_unknown")
+        self.assertFalse(isolation.available(claim))
+
+    def test_same_image_changed_commit_is_not_authorized(self):
+        plan = self.plan()
+        path = self.root / "manager-result.json"
+        path.write_bytes(encoded(dict(files={"rootvm.gpkg": digest(b"mgr")},
+                                      manager_commit="c"*40, abi_commit="d"*40)))
+        self.assertFalse(self.registry.adapters["qemu"].probe(plan["slots"][0])["ready"])
+
+    def test_denied_activation_of_incomplete_partition(self):
+        def policy(path, *args, **kwargs):
+            return {"cgroup": "0::/cpu-test", "cpuset.cpus.partition":"isolated",
+                    "cpuset.cpus.effective":"1", "memory.max":"2147483648",
+                    "memory.swap.max":"0", "cpuset.mems.effective":"0"}[path.name]
+        with patch.object(Path, "read_text", policy), patch.object(os, "sched_getaffinity", return_value={1}), \
+                patch.object(isolation, "_cpu_domain", return_value=({0, 1}, {0, 1})):
+            with self.assertRaisesRegex(ValueError, "SMT"):
+                isolation.reservation([1], "partitioned")
