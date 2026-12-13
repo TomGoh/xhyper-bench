@@ -1,0 +1,50 @@
+# QEMU 工作机与 Primary 控制程序
+
+工作机在一台已经确认的 Linux 机器上执行一次操作。每次创建新的 QEMU 和 Primary Linux。测量使用标准输入输出、Linux 公共进程接口以及用户态探针，正常构建可以关闭所有非必要的虚拟化层日志。计分主体是 Primary。
+
+## 工作机
+
+[工作机入口](../../xhyper_bench/qemu/worker.py) 接收适配器核实过的请求及本次操作的独占输出目录。请求中的命令由已登记的可信用例生成。工作机没有通用的网络命令入口。每份请求携带操作标识、载荷摘要、冻结计划格、工作机身份、实际产物身份、启动参数和工作量。辅助文件均只属于本次尝试。
+
+| 记录 | 归属与含义 |
+| --- | --- |
+| `qemu-process/worker.json` | 放行前同步登记的 PID、进程组、工作机启动身份和进程启动刻度。 |
+| `console.log` | QEMU 标准输出和标准错误的原始字节，含串口回显。 |
+| `events.jsonl` | 工作机单调时钟、串口收发方向及接收偏移、进程位置、命令状态和停止结果。 |
+| `stdout.txt` | 可交给用例分析器的已核对输出。文本换行转换为 LF。 |
+| `result.json` | 只有工作机已经完成处理时才发布。回显请求身份、测量事实及独立清理状态。 |
+
+启动器在新的进程会话中先等待授权管道，设定父进程退出时由内核终止自身。工作机按可选 `cpus` 配置设置并回读子进程的 CPU 亲和性，持久化身份后才放行。收尾复用[本地进程监督](../../xhyper_bench/local/supervisor.py)的会话成员扫描和 pidfd 核验。若工作机在测量中消失，恢复按持久化身份重新确认停止，不重新启动负载。停止证明不足时为 `held_unknown`。模拟器被监督程序停止与 Guest 主动关机是两个独立事件。
+
+工作机在正式窗口前后保存 /proc 中的进程所属 cgroup、可见的 cgroup v2 祖先限制和线程亲和性。要求绑核时，任一已观测线程超出指定集合即拒绝成绩。这些是边界快照，无法证明窗口内每一时刻的外部负载。
+
+## Host 启动与命令
+
+[串口协议](../../xhyper_bench/qemu/console.py) 面向 `-nographic` 标准输入输出和 BusyBox 的 `askfirst` 根 shell。等待控制台提示后发送换行，再发随机挑战。有效帧须完整包含本次随机标识、现场求得的运算结果、Boot ID、内核版本及在线 CPU 列表。提示符、旧日志、命令原文均不足以结束启动测量。
+
+`host.boot.exec_to_response_ns` 从首次核对实际 QEMU 的可执行文件身份和参数开始，至工作机读到完整响应结束。它包括控制台激活、挑战和串口传输。实际 exec 系统调用至工作机观察到进程之间存在采样延迟，不将此指标解释为精确的内核执行时刻。启动单独受 `boot_s` 控制，默认 240 秒，正式命令使用用例的 `timeout_s`。任一时限耗尽均保留原始文件并执行有界清理。
+
+每个命令在 Primary 端先合并标准输出和标准错误，运行结束后通过独立随机边界、退出状态和 SHA-256 交付文本。工作机只从边界内的已核实字节生成结果。运行期间的其他串口消息留在原始日志中。若内核日志恰好插入结果传输的帧内，摘要不符时拒绝本次观测。工具须输出 UTF-8 文本和 LF 换行，最长单行 8 MiB，总量不超过 16 MiB。原始串口会记录命令和输出，只允许公开的测试参数。
+
+## Guest 生命周期与干扰
+
+[Primary 和 Guest 共用的静态工具](../../probes/guest-control/main.c) 复用现有 Linux 生命周期验证路径中的 crosvm 参数、Guest 就绪协议及关机方式。使用下面的命令编译，将二进制安装到两个 initrd 的 `/sbin/bench-guest-control`。
+
+```sh
+aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -static -pthread \
+    probes/guest-control/main.c -o bench-guest-control
+```
+
+Primary 需提供 `/sbin/crosvm`、`/guest/Image`、`/guest/initrd-shell.img` 和 `/dev/xhyper` 驱动。Guest 的 init 在挂载 proc、sysfs 并打开控制台后发出完整的 `XHYPER_D42_SHELL_READY` 行，随后进入 shell。Guest 只需原有 Linux 接口。工作机先核对 Primary 不存在其他 crosvm，并在用例结束后再次核实同一 Host Boot ID 和 VMM 已退出。
+
+| 口径 | 计时端点 |
+| --- | --- |
+| 创建至就绪 | Primary 发起 fork 到收到新 Guest 控制程序返回本次令牌及 Boot ID。Guest 检查在线 CPU 数量，随后才触页。 |
+| 关机至退出 | Primary 向 Guest 发送关机命令到回收该 crosvm 子进程并取得退出状态。Guest 执行 `poweroff -f`。 |
+| 周转 | 第一次发出关机到下一台同配置 Guest 通过独立应答。要求新 Boot ID 和两次 VMM 正常退出。 |
+
+三个时段均使用 Primary 的 `CLOCK_MONOTONIC`。程序按系统页大小写入和读回指定私有工作集，保持映射至关机。触页完成量不代表返还的物理页数，周转时间也不代表某条内部回收路径耗时。
+
+[干扰条件](../../xhyper_bench/qemu/lifecycle.py)包括无 Guest、空闲、单线程计算、64 MiB 内存遍历和持续启停。空闲条件在命令边界两次请求响应。计算和内存负载在 Guest 内用计数器确认两次采样之间有进展，计数分别以 4096 次整数递推和 4096 字节范围内的逐缓存行读写为一个批次。持续启停先完成预热，至少一次完整的关闭与重建后仍须观察到 Host 命令在运行。过短的工作量会被拒绝。所有条件只汇总 Primary 工作量的实际成绩。
+
+[工作机协议测试](../../tests/qemu/test_worker.py)运行一个假的串口子进程。[控制程序测试](../../tests/qemu/test_worker_control.py)以本机编译器构建 Primary 端并注入脚本化 VMM，验证状态和计时协议。两者均不启动真实虚拟机。

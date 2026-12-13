@@ -1,0 +1,71 @@
+"""Compile the Primary helper against a pipe speaking the initrd's lifecycle protocol."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from xhyper_bench.qemu.lifecycle import _load_result, _validate_vms
+
+
+_FAKE_CROSVM = """#!/usr/bin/env python3
+import os, sys, uuid
+assert sys.argv[1:3] == ["run", "--hypervisor=xhyper"]
+print("XHYPER_D42_SHELL_READY", flush=True)
+cmd, path, action, mode, touch, token = input().split()
+assert (cmd, path, action) == ("exec", "/sbin/bench-guest-control", "guest")
+print("XBG", token, "READY", uuid.uuid4())
+print("XBG", token, "LOADED", mode, int(touch) << 20, flush=True)
+n = 0
+for command in sys.stdin:
+    if command.strip() == "poweroff":
+        sys.exit(int(os.getenv("FAIL_STATUS", "0")))
+    if mode in ("cpu", "memory") and not os.getenv("NO_PROGRESS"):
+        n += 1
+    print("XBG", token, "SAMPLE", n, flush=True)
+sys.exit(1)
+"""
+
+
+@unittest.skipUnless(shutil.which("cc"), "needs a native C compiler")
+class ControlTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        mock = base / "crosvm"
+        mock.write_text(_FAKE_CROSVM)
+        mock.chmod(0o700)
+        src = Path(__file__).resolve().parents[2] / "probes/guest-control/main.c"
+        cls.binary = base / "control"
+        subprocess.run(["cc", "-std=c11", "-Werror", "-O2", "-Wall", "-Wextra", "-pthread",
+                        f'-DCROSVM="{mock}"', str(src), "-o", str(cls.binary)], check=True, timeout=30)
+
+    def invoke(self, mode, *args, **env):
+        return subprocess.run([self.binary, mode, "256", "64" if mode == "memory" else "0", *args],
+                              env={**os.environ, **env}, capture_output=True, text=True, timeout=10)
+
+    def test_lifecycle_and_nonzero_status(self):
+        result = self.invoke("lifecycle")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = _validate_vms(result.stdout.splitlines(), "host")
+        self.assertEqual(len(records), 2)
+        self.assertNotEqual(self.invoke("lifecycle", FAIL_STATUS="33").returncode, 0)
+
+    def test_guest_interference(self):
+        for mode in ("idle", "memory", "cpu"):
+            with self.subTest(mode=mode):
+                result = self.invoke(mode, "printf", "host result\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                _, output = _load_result(result.stdout, mode, "host")
+                self.assertEqual(output, "host result\n")
+        self.assertNotEqual(self.invoke("cpu", "true", NO_PROGRESS="1").returncode, 0)
+        self.assertNotEqual(self.invoke("cpu", "false").returncode, 0)
+
+    def test_cycle_must_span_the_workload(self):
+        result = self.invoke("cycle", "sh", "-c", "sleep .6 && echo ok")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, output = _load_result(result.stdout, "cycle", "host")
+        self.assertEqual(output, "ok\n")
