@@ -38,18 +38,23 @@ class ProbeProtocolTests(unittest.TestCase):
 
     def test_full_response_only(self):
         case = "host.cpu.fixed"
-        good = response(case, {}, [[100, 70], [200, 74], [160, 78], [190, 100], [500, 120]])
+        good = response(case, {}, [[100000, 70000], [200000, 74000], [160000, 78000],
+                                  [190000, 100000], [500000, 120000]])
         good["sha256"] = hashlib.sha256(bytes(1048576)).hexdigest()
         values = probes.parse(case, {}, json.dumps(good))
-        self.assertEqual(values["host.cpu.sha256_elapsed_ns"], 190)
-        self.assertEqual(values["host.cpu.sha256_process_cpu_ns"], 78)
+        self.assertEqual(values["host.cpu.sha256_elapsed_ns"], 190000)
+        self.assertEqual(values["host.cpu.sha256_process_cpu_ns"], 78000)
         self.assertEqual(values["host.cpu.sha256_bytes"], 1048576)
-        for key, value in (("case", "host.vm.open"), ("version", True), ("args", [0, True, 5]),
+        definitions = probes.CASES[case]["metrics"]
+        self.assertEqual(definitions["host.cpu.sha256_elapsed_ns"]["clock_type"], "host.monotonic")
+        self.assertEqual(definitions["host.cpu.sha256_process_cpu_ns"]["clock_type"], "host.wait4")
+        self.assertEqual(definitions["host.cpu.sha256_bytes"]["clock_type"], "host.count")
+        for key, value in (("case", "host.vm.open"), ("resolution_ns", 200000), ("version", True), ("args", [0, True, 5]),
                            ("args", [0, 1, 6]), ("page_size", 1), ("completed", 4), ("samples", []),
                            ("sha256", "a" * 64), ("unplanned", 7), ("resolution_ns", 0)):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 probes.parse(case, {}, json.dumps({**good, key: value}))
-        for sample in ([1], [1, 2, 3], [True, 2], [-1, 1], [1, float("nan")], [0, 0], [1, 2**64]):
+        for sample in ([1], [1, 2, 3], [True, 2], [-1, 1], [1, float("nan")], [0, 0], [100000, 70001], [1, 2**64]):
             bad = deepcopy(good)
             bad["samples"][2] = sample
             with self.subTest(sample=sample), self.assertRaises(ValueError):
@@ -81,7 +86,12 @@ class ProbeProtocolTests(unittest.TestCase):
             "host.timer.event.median_ns": 50.5,
             "host.timer.event.p95_ns": 95, "host.timer.event.p99_ns": 99,
             "host.timer.event.max_ns": 2000001, "host.timer.event.missed_periods": 2,
+            "host.timer.event.reads": 100, "host.timer.event.expirations": 102,
+            "host.timer.event.missed_ratio": 2 / 102,
         })
+        no_miss = probes.parse(case, args, json.dumps(response(case, args, [[1, 0]] * 100)))
+        self.assertEqual(no_miss["host.timer.event.missed_ratio"], 0)
+        self.assertEqual(no_miss["host.timer.event.expirations"], len(rows))
         rows[-1][1] = 3
         with self.assertRaises(ValueError):
             probes.parse(case, args, json.dumps(response(case, args, rows)))

@@ -13,6 +13,18 @@ def _integer(default, low, high):
     return {"type": "integer", "default": default, "minimum": low, "maximum": high}
 
 
+def _metric(name, unit):
+    if name == "host.cpu.sha256_process_cpu_ns":
+        clock = "host.wait4"
+    elif unit in ("B", "count", "ratio"):
+        clock = "host.count"
+    else:
+        clock = "host.monotonic"
+    neutral = unit == "B" or name in ("host.timer.event.reads", "host.timer.event.expirations")
+    return dict(unit=unit, metric_version=1, ratio_scale=True, clock_type=clock,
+                direction="neutral" if neutral else "lower")
+
+
 def _case(metrics, *, tail=False, **extra):
     # Insertion order below is the probe's argv protocol, independent of frozen JSON key order.
     return {
@@ -23,11 +35,7 @@ def _case(metrics, *, tail=False, **extra):
             "repetitions": _integer(1000, 100, 4096) if tail else _integer(5, 1, 4096),
             **extra,
         },
-        "metrics": {
-            key: {"unit": unit, "metric_version": 1, "ratio_scale": True,
-                  "direction": "neutral" if unit == "B" else "lower"}
-            for key, unit in metrics.items()
-        },
+        "metrics": {key: _metric(key, unit) for key, unit in metrics.items()},
     }
 
 
@@ -59,7 +67,11 @@ CASES = {
         stride_bytes={"type": "integer", "values": [64, 4096, 65536, 2097152], "default": 4096},
     ),
     "host.timer.event": _case({
-        **_latency("host.timer.event"), "host.timer.event.missed_periods": "count",
+        **_latency("host.timer.event"),
+        "host.timer.event.reads": "count",
+        "host.timer.event.expirations": "count",
+        "host.timer.event.missed_periods": "count",
+        "host.timer.event.missed_ratio": "ratio",
     }, tail=True, interval_us=_integer(1000, 100, 10000)),
     **{name: _case(_latency(name), tail=True, peer_cpu=_integer(1, 0, 1023))
        for name in ("host.ipc.pipe", "host.ipc.futex")},
@@ -133,7 +145,11 @@ def _samples(stdout, case_id, args):
         if case_id == "host.timer.event":
             if row[1] * args["interval_us"] * 1000 > row[0]:
                 raise ValueError("inconsistent missed timer periods")
-        elif not all(row):
+        elif case_id == "host.cpu.fixed":
+            # wait4 exports struct timeval at microsecond precision, independent of CLOCK_MONOTONIC.
+            if row[0] < doc["resolution_ns"] or not row[1] or row[1] % 1000:
+                raise ValueError("invalid hash timing or wait4 precision")
+        elif min(row) < doc["resolution_ns"]:
             raise ValueError("duration below clock resolution")
     if case_id == "host.cpu.fixed" and doc["sha256"] != _SHA256:
         raise ValueError("invalid workload checksum")
@@ -167,6 +183,11 @@ def parse(case_id, parameters, stdout):
         for pct in (95, 99):
             result[f"{case_id}.p{pct}_ns"] = times[(len(rows) * pct - 1) // 100]
         if case_id == "host.timer.event":
-            result["host.timer.event.missed_periods"] = sum(row[1] for row in rows)
+            missed = sum(row[1] for row in rows)
+            expirations = len(rows) + missed
+            result["host.timer.event.reads"] = len(rows)
+            result["host.timer.event.expirations"] = expirations
+            result["host.timer.event.missed_periods"] = missed
+            result["host.timer.event.missed_ratio"] = missed / expirations
         return result
     return {next(iter(CASES[case_id]["metrics"])): duration}
