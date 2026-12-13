@@ -1,0 +1,61 @@
+#include "probe.h"
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static uint64_t timeval_ns(struct timeval t)
+{
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_usec * 1000;
+}
+
+void sha256_run(struct run *r)
+{
+    if (r->nargs != 3) errx(1, "unexpected hash parameters");
+    const size_t bytes = 1024 * 1024;
+    int input = memfd_create("xhb-hash", MFD_CLOEXEC);
+    CHECK(input);
+    CHECK(ftruncate(input, bytes));
+    void *data = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, input, 0);
+    if (data == MAP_FAILED) err(1, "hash input");
+    memset(data, 0, bytes);
+    CHECK(munmap(data, bytes));
+    r->fields = 2;
+    r->sha256 = "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58";
+    for (unsigned i = 0; i < r->args[1] + r->args[2]; i++) {
+        CHECK(lseek(input, 0, SEEK_SET));
+        int output[2];
+        CHECK(pipe2(output, O_CLOEXEC));
+        uint64_t start = now_ns();
+        pid_t child = fork();
+        CHECK(child);
+        if (!child) {
+            if (dup2(input, STDIN_FILENO) < 0 || dup2(output[1], STDOUT_FILENO) < 0)
+                _exit(126);
+#ifdef XHB_NATIVE_SHA256
+            execl("/usr/bin/sha256sum", "sha256sum", (char *)NULL);
+#else
+            execl("/bin/busybox", "busybox", "sha256sum", (char *)NULL);
+#endif
+            _exit(127);
+        }
+        CHECK(close(output[1]));
+        struct rusage usage;
+        int status;
+        CHECK(wait4(child, &status, 0, &usage));
+        uint64_t elapsed = now_ns() - start;
+        char result[128] = {0};
+        ssize_t n = read(output[0], result, sizeof(result));
+        CHECK(close(output[0]));
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+            n != 68 || memcmp(result, r->sha256, 64) || memcmp(result + 64, "  -\n", 4) ||
+            lseek(input, 0, SEEK_CUR) != (off_t)bytes)
+            errx(1, "SHA-256 tool failed, short read or wrong digest");
+        if (i >= r->args[1]) {
+            r->samples[i - r->args[1]][0] = elapsed;
+            r->samples[i - r->args[1]][1] = timeval_ns(usage.ru_utime) + timeval_ns(usage.ru_stime);
+        }
+    }
+    CHECK(close(input));
+}

@@ -1,0 +1,29 @@
+/* Linux user-space benchmark protocol v1. */
+#pragma once
+#include <err.h>
+#include <stdint.h>
+#include <string.h>
+
+enum { MAX_SAMPLES = 4096, MAX_ARGS = 5, MAX_FIELDS = 3 };
+struct run {
+    const char *name;
+    unsigned args[MAX_ARGS]; /* cpu, warmup, repetitions, case parameters */
+    unsigned nargs, fields;
+    uint64_t samples[MAX_SAMPLES][MAX_FIELDS];
+    const char *sha256;
+};
+
+#define CHECK(call) do { if ((call) < 0) err(1, "%s", #call); } while (0)
+static inline int is_case(const struct run *r, const char *name)
+{
+    return strcmp(r->name, name) == 0;
+}
+
+uint64_t now_ns(void);
+void pin_cpu(unsigned cpu);
+void *allocate(size_t bytes);
+void memory_run(struct run *r, size_t page_size);
+void ipc_run(struct run *r);
+void timer_run(struct run *r);
+void vm_run(struct run *r, size_t page_size);
+void sha256_run(struct run *r);

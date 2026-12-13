@@ -1,0 +1,172 @@
+"""Primary Linux 用户态探针。每份回执绑定执行参数，保留逐轮原值供离线复算。"""
+
+import json
+from statistics import median
+
+from ..planning.validation import checked_value
+
+PROGRAM = "/usr/bin/xhb-probe"
+_SHA256 = "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58"
+
+
+def _integer(default, low, high):
+    return {"type": "integer", "default": default, "minimum": low, "maximum": high}
+
+
+def _case(metrics, *, tail=False, **extra):
+    # Insertion order below is the probe's argv protocol, independent of frozen JSON key order.
+    return {
+        "timeout_s": 120,
+        "parameters": {
+            "cpu": _integer(0, 0, 1023),
+            "warmup": _integer(10 if tail else 1, 0, 1024),
+            "repetitions": _integer(1000, 100, 4096) if tail else _integer(5, 1, 4096),
+            **extra,
+        },
+        "metrics": {
+            key: {"unit": unit, "metric_version": 1, "ratio_scale": True,
+                  "direction": "neutral" if unit == "B" else "lower"}
+            for key, unit in metrics.items()
+        },
+    }
+
+
+def _latency(prefix):
+    return {f"{prefix}.{field}_ns": "ns" for field in ("median", "p95", "p99", "max")}
+
+
+_SIZE = _integer(16384, 64, 131072)
+CASES = {
+    "host.cpu.fixed": _case({
+        "host.cpu.sha256_elapsed_ns": "ns",
+        "host.cpu.sha256_process_cpu_ns": "ns",
+        "host.cpu.sha256_bytes": "B",
+    }),
+    "host.memory.first-touch": _case({
+        "host.memory.first_touch_ns": "ns",
+        "host.memory.first_touch_ns_per_page": "ns/page",
+    }, size_kib=_SIZE),
+    "host.memory.mapping": _case({
+        "host.memory.mmap_ns": "ns",
+        "host.memory.touch_ns": "ns",
+        "host.memory.munmap_ns": "ns",
+    }, size_kib=_SIZE),
+    "host.memory.random": _case({"host.memory.random_ns_per_access": "ns/access"},
+                                size_kib=_SIZE, seed=_integer(42, 1, 2**32 - 1)),
+    "host.memory.page-stride": _case(
+        {"host.memory.stride_ns_per_access": "ns/access"},
+        size_kib=_SIZE,
+        stride_bytes={"type": "integer", "values": [64, 4096, 65536, 2097152], "default": 4096},
+    ),
+    "host.timer.event": _case({
+        **_latency("host.timer.event"), "host.timer.event.missed_periods": "count",
+    }, tail=True, interval_us=_integer(1000, 100, 10000)),
+    **{name: _case(_latency(name), tail=True, peer_cpu=_integer(1, 0, 1023))
+       for name in ("host.ipc.pipe", "host.ipc.futex")},
+    **{name: _case({name + "_ns": "ns"})
+       for name in ("host.vm.open", "host.vm.create", "host.vm.close")},
+    "host.vm.memory-register": _case({"host.vm.register_ns": "ns"}, size_kib=_SIZE),
+}
+
+
+def validate(case_id, parameters):
+    """检查参数、补齐默认值并约束链长，避免工作集退化为单点访问。"""
+    if case_id not in CASES or not isinstance(parameters, dict):
+        raise ValueError("unknown probe or invalid parameters")
+    specs = CASES[case_id]["parameters"]
+    if parameters.keys() - specs.keys():
+        raise ValueError(f"unknown parameter for {case_id}")
+    args = {name: checked_value(parameters.get(name, spec["default"]), spec, name)
+            for name, spec in specs.items()}
+    if "size_kib" in args:
+        size = args["size_kib"]
+        if size & (size - 1):
+            raise ValueError("size_kib must be a power of two")
+        if size * 1024 < 16 * args.get("stride_bytes", 64):
+            raise ValueError("stride must leave at least 16 nodes")
+    return args
+
+
+def invocation(case_id, parameters):
+    """生成目标 Linux 文件系统内的绝对路径及纯数字参数。"""
+    args = validate(case_id, parameters)
+    return [PROGRAM, case_id, *map(str, args.values())]
+
+
+def _object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate probe field")
+    return result
+
+
+def _uint(value):
+    return type(value) is int and 0 <= value < 2**64
+
+
+def _samples(stdout, case_id, args):
+    if not isinstance(stdout, str) or len(stdout) > 512 * 1024:
+        raise ValueError("invalid probe response")
+    try:
+        doc = json.loads(stdout, object_pairs_hook=_object)
+    except RecursionError as exc:
+        raise ValueError("malformed probe JSON") from exc
+    keys = {"case", "args", "samples", "page_size", "resolution_ns", "version",
+            "completed", "clock_pair_ns", "empty_ns"}
+    if case_id == "host.cpu.fixed":
+        keys.add("sha256")
+    if not isinstance(doc, dict) or doc.keys() != keys:
+        raise ValueError("unexpected probe fields")
+    if (not all(_uint(doc[k]) for k in keys - {"case", "args", "samples", "sha256"})
+            or doc["version"] != 1 or doc["case"] != case_id or not doc["resolution_ns"]
+            or doc["page_size"] not in (4096, 16384, 65536)
+            or doc["args"] != list(args.values()) or not all(map(_uint, doc["args"]))):
+        raise ValueError("probe identity, clock or parameter mismatch")
+    rows = doc["samples"]
+    if (not isinstance(rows, list) or doc["completed"] != args["repetitions"]
+            or len(rows) != doc["completed"]):
+        raise ValueError("incomplete sample set")
+    fields = {"host.memory.mapping": 3, "host.timer.event": 2, "host.cpu.fixed": 2}.get(case_id, 1)
+    for row in rows:
+        if not isinstance(row, list) or len(row) != fields or not all(map(_uint, row)):
+            raise ValueError("invalid timing sample")
+        if case_id == "host.timer.event":
+            if row[1] * args["interval_us"] * 1000 > row[0]:
+                raise ValueError("inconsistent missed timer periods")
+        elif not all(row):
+            raise ValueError("duration below clock resolution")
+    if case_id == "host.cpu.fixed" and doc["sha256"] != _SHA256:
+        raise ValueError("invalid workload checksum")
+    return rows, doc["page_size"]
+
+
+def parse(case_id, parameters, stdout):
+    """对严格核验的测量窗求中位数。尾部百分位采用有序样本的上取整秩。"""
+    args = validate(case_id, parameters)
+    rows, page_size = _samples(stdout, case_id, args)
+    times = sorted(row[0] for row in rows)
+    duration = median(times)
+    if case_id == "host.cpu.fixed":
+        return {
+            "host.cpu.sha256_elapsed_ns": duration,
+            "host.cpu.sha256_process_cpu_ns": median(row[1] for row in rows),
+            "host.cpu.sha256_bytes": 1024**2,
+        }
+    if case_id == "host.memory.mapping":
+        return {"host.memory.touch_ns": duration, "host.memory.mmap_ns": median(row[1] for row in rows),
+                "host.memory.munmap_ns": median(row[2] for row in rows)}
+    if case_id == "host.memory.first-touch":
+        pages = args["size_kib"] * 1024 // page_size
+        return {"host.memory.first_touch_ns": duration, "host.memory.first_touch_ns_per_page": duration / pages}
+    if case_id.startswith("host.memory."):
+        nodes = args["size_kib"] * 1024 // args.get("stride_bytes", 64)
+        accesses = nodes * ((65536 + nodes - 1) // nodes)
+        duration /= accesses
+    if case_id.startswith(("host.ipc.", "host.timer.")):
+        result = {case_id + ".median_ns": duration, case_id + ".max_ns": times[-1]}
+        for pct in (95, 99):
+            result[f"{case_id}.p{pct}_ns"] = times[(len(rows) * pct - 1) // 100]
+        if case_id == "host.timer.event":
+            result["host.timer.event.missed_periods"] = sum(row[1] for row in rows)
+        return result
+    return {next(iter(CASES[case_id]["metrics"])): duration}
