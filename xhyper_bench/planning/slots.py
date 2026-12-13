@@ -82,6 +82,8 @@ def bind_variants(author, inventory, scenario, cases, profiles):
                                            capabilities=required, missing_capabilities=missing))
             if factors:
                 templates[variant][-1]['variant_conditions'] = factors
+            if 'analysis_set' in author:
+                templates[variant][-1]['analysis_set'] = author['analysis_set']
     return resolved, templates
 
 

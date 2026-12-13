@@ -1,10 +1,12 @@
 """把一次本地操作分为只读探测、预设、隔离执行、证据交接和恢复。"""
 from copy import deepcopy
 import math
+import os
 from pathlib import Path
 import time
 from uuid import UUID
 
+from .. import isolation
 from ..adapters import call_with_timeout, pause_stage_timeout
 from ..extensions import load_extension
 from ..files import digest, encoded, mkdir_durable, publish, read_json
@@ -127,11 +129,22 @@ class LocalAdapter:
         """调用插件的只读 probe(slot) 获取目标身份、产物摘要与环境事实。"""
         return _public_probe(slot, self._module().probe(deepcopy(slot)))
 
+    def wait_for_capacity(self, slot):
+        """使用本机 CPU 或内存的目标可通过 worker:local 加入共享工作机仲裁。"""
+        if "worker:local" not in slot.get("resources", ()):
+            return True
+        claim = isolation.reservation(sorted(os.sched_getaffinity(0)), "exclusive")
+        return isolation.available(claim) and not isolation.other_emulators(claim)
+
     def apply_preset(self, operation, before):
         """应用预设（WAL 预写前值）、按强弱策略回读验证并执行带超时保护的校准短测。"""
         slot = operation["slot"]
         directory = self._directory(operation)
         mkdir_durable(directory)
+        if "worker:local" in slot.get("resources", ()):
+            claim = isolation.reservation(sorted(os.sched_getaffinity(0)), "exclusive")
+            if not isolation.acquire(operation["operation_id"], claim, isolation.owner(directory)):
+                return {"ready": False, "reason_code": "worker_occupied"}
         module = self._module()
         preset_timeout = slot.get("stage_timeouts", {}).get("preset_s", self.prepare_timeout_s)
         preset_deadline = time.monotonic() + float(preset_timeout)
@@ -266,6 +279,8 @@ class LocalAdapter:
         else:
             cleanup = "not_needed"
 
+        if cleanup in ("verified", "partial", "not_needed") and "worker:local" in operation["slot"].get("resources", ()):
+            isolation.release(operation["operation_id"], isolation.owner(directory))
         raw = {}
         if stopped and (run_result is None or "worker_cleanup" not in run_result):
             for name in ("stdout", "stderr"):

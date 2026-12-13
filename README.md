@@ -4,7 +4,13 @@
 
 xhyper-bench 用同一份实验计划测量一个或多个系统版本。计划声明哪些条件必须一致，后端在运行时回读目标、产物和配置，报告把每个差值关联到实际观测、尝试与原始证据。参考版本在生成报告时选择，同一次采集可以回答不同的比较问题。
 
-项目服务于两类实验。实机实验要比较麒麟 100 上 pKVM 和 XHyper 运行同配置 Guest 的表现；提交实验要在受控 QEMU 环境中比较多个 XHyper 构建，包括从 Primary Linux Host 启停 Secondary Guest 的路径。**目前可直接运行的是 Linux 本地进程后端和 A/A 示例**。实机与 QEMU 的执行后端仍处于设计阶段。冻结 ISO 可以作为某份实机清单的输入，其他实验可以绑定各自的产物。 [实机方案](docs/pd2508-baseline.md) · [QEMU 方案](docs/qemu-xhyper-baseline.md)
+项目服务于两类实验。实机实验要比较麒麟 100 上 pKVM 和 XHyper 运行同配置 Guest 的表现；提交实验要在受控 QEMU 环境中比较多个 XHyper 构建，包括从 Primary Linux Host 启停 Secondary Guest 的路径。**已支持 Linux 本地进程和 QEMU AArch64 Primary VM 两种执行方式**。QEMU 默认在当前 Linux 机器运行，另可接入工作机池。PD2508 实机控制仍在设计中。冻结 ISO 可以作为某份实机清单的输入，其他实验可以绑定各自的产物。 [实机方案](docs/pd2508-baseline.md) · [QEMU 方案](docs/qemu-xhyper-baseline.md)
+
+## 测量 Primary VM
+
+使用 `--plugin builtin:qemu` 加载随包的 QEMU 适配器。以原始 XHyper 和 Manager 构建运行测试，通过工作机和 Linux 用户态测量 Host 启动、CPU、内存、调度、定时唤醒及虚拟化接口的开销。可以改变 Guest 的负载条件来评价它对同一项 Host 操作的影响。
+
+[本机运行与隔离要求](docs/modules/qemu.md) · [构建测试 initrd](docs/modules/qemu-worker.md) · [实验设计与对照](docs/qemu-xhyper-baseline.md) · [示例计划](examples/qemu/)
 
 ## 架构与实验单位
 

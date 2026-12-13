@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "scenario": "qemu.host-only",
+  "variants": {
+    "reference": {
+      "target": "worker",
+      "artifact_set": "reference"
+    },
+    "candidate": {
+      "target": "worker",
+      "artifact_set": "candidate"
+    }
+  },
+  "suite": {
+    "suite_id": "qemu.smoke",
+    "suite_version": 1
+  },
+  "blocks": [
+    {
+      "block_id": "round-1",
+      "variant_order": [
+        "reference",
+        "candidate"
+      ]
+    },
+    {
+      "block_id": "round-2",
+      "variant_order": [
+        "candidate",
+        "reference"
+      ]
+    }
+  ],
+  "pairing": "paired",
+  "independent_unit": "block",
+  "max_attempts_per_slot": 1
+}

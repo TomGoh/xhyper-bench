@@ -287,3 +287,19 @@ def restore(slot, applied):
         self.assertEqual(s["attempts"][0]["cleanup_state"], "verified")
         self.assertEqual(self.device.read_text(), "private-before")
         self.assertFalse(self.called.exists())
+
+    def test_shared_worker_blocks_other_target_before_preset(self):
+        from uuid import uuid4
+        from xhyper_bench import isolation
+
+        self.plan["slots"][0]["resources"] = ["worker:local"]
+        op = str(uuid4())
+        with patch.object(isolation, "_directory", return_value=self.root / "shared-locks"):
+            claim = {"mode": "exclusive", "cpus": [0]}
+            self.assertTrue(isolation.acquire(op, claim, "other"))
+            self.assertFalse(self.run_plan()["attempts"])
+            self.assertFalse(self.called.exists())
+            isolation.release(op, "other")
+            with patch.object(isolation, "other_emulators", return_value=False):
+                self.assertEqual(self.resume()["state"], "closed")
+            self.assertTrue(isolation.available(claim))

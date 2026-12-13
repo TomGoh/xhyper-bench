@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "scenario": "qemu.host-only",
+  "variants": {
+    "reference": {
+      "target": "worker",
+      "artifact_set": "reference"
+    },
+    "candidate": {
+      "target": "worker",
+      "artifact_set": "candidate"
+    }
+  },
+  "cases": [
+    {
+      "case_id": "host.memory.random",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 64
+      },
+      "instance_id": "chain-64k"
+    },
+    {
+      "case_id": "host.memory.random",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 256
+      },
+      "instance_id": "chain-256k"
+    },
+    {
+      "case_id": "host.memory.random",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 1024
+      },
+      "instance_id": "chain-1024k"
+    },
+    {
+      "case_id": "host.memory.random",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 4096
+      },
+      "instance_id": "chain-4096k"
+    },
+    {
+      "case_id": "host.memory.random",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 16384
+      },
+      "instance_id": "chain-16384k"
+    },
+    {
+      "case_id": "host.memory.random",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 65536
+      },
+      "instance_id": "chain-65536k"
+    },
+    {
+      "case_id": "host.memory.random",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 131072
+      },
+      "instance_id": "chain-131072k"
+    },
+    {
+      "case_id": "host.memory.page-stride",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 65536,
+        "stride_bytes": 64
+      },
+      "instance_id": "stride-64"
+    },
+    {
+      "case_id": "host.memory.page-stride",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 65536,
+        "stride_bytes": 4096
+      },
+      "instance_id": "stride-4096"
+    },
+    {
+      "case_id": "host.memory.page-stride",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 65536,
+        "stride_bytes": 65536
+      },
+      "instance_id": "stride-65536"
+    },
+    {
+      "case_id": "host.memory.page-stride",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 65536,
+        "stride_bytes": 2097152
+      },
+      "instance_id": "stride-2097152"
+    }
+  ],
+  "blocks": [
+    {
+      "block_id": "round-1",
+      "variant_order": [
+        "reference",
+        "candidate"
+      ]
+    },
+    {
+      "block_id": "round-2",
+      "variant_order": [
+        "candidate",
+        "reference"
+      ]
+    }
+  ],
+  "pairing": "paired",
+  "independent_unit": "block",
+  "max_attempts_per_slot": 1
+}

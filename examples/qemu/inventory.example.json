@@ -1,0 +1,59 @@
+{
+  "targets": {
+    "worker": {
+      "stable_id": "illustration",
+      "platform": "linux",
+      "os": "linux",
+      "roles": {
+        "worker": {
+          "os": "linux",
+          "platform": "virt"
+        },
+        "host": {
+          "os": "linux",
+          "platform": "virt"
+        },
+        "guest": {
+          "os": "linux",
+          "platform": "virt"
+        }
+      }
+    }
+  },
+  "artifact_sets": {
+    "reference": {
+      "sha256": "3c3745280c44a6e60ce63552a6bb09ff86cb33305016fd4cd5d2f676fc12dde4",
+      "components": {
+        "image": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "manager": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "host_kernel": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "host_initrd": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "launch": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "qemu": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "commits": {
+        "xhyper": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "directory": "/example/only/reference"
+    },
+    "candidate": {
+      "sha256": "57c14e98139c5948c868528cb7dc75478f34c84b9444a5009c30febb6adf1154",
+      "components": {
+        "image": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "manager": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "host_kernel": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "host_initrd": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "launch": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "qemu": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "commits": {
+        "xhyper": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "directory": "/example/only/candidate"
+    }
+  },
+  "qemu": {
+    "runner": "local",
+    "executable": "/example/only/qemu-system-aarch64"
+  }
+}

@@ -1,10 +1,10 @@
 # PD2508 与 QEMU 平台适配器
 
-两条路径使用同一套操作账本、能力检查和采集协议。PD2508 的负载运行在普通 Linux 桌面 Guest 中，由现有 Android 管理软件启动，关机从用例指定的 Guest 终端或同一管理入口发起。QEMU Host-only 计划在 XHyper 引导的 Linux Host 中运行工作量，启动链包含 Manager。完整 QEMU CI 同时调度[Secondary Linux 生命周期与内存回收](../qemu-xhyper-baseline.md#secondary-linux-生命周期与内存回收)。三项用例为 `pd2508.desktop-cycle`、`qemu.host-cycle` 和 `qemu.secondary-reclaim`。每个计划格安排一次启动周期，尝试记录其实际到达的阶段。以下接口供首版实现，现场资格由实际尝试的证据确定。 [计划和 Profile](README.md) · [运行账本](execution.md) · [测量与比较](measurement.md)
+PD2508 通过 Android 管理入口操作桌面 Guest。QEMU 在 XHyper 引导的 Primary Linux 内运行用户态测试，使用 Secondary Linux 评价虚拟化生命周期和 Guest 对 Primary 的干扰。两条路径共用计划、操作、证据和统计机制。[Primary 实验](../qemu-xhyper-baseline.md) · [执行协议](execution.md)
 
 ## 适配器边界
 
-本节约定当前框架调用后端的方式。下文的 PD2508 和 QEMU 路径是待接入的平台设计。控制端通过 `register(registry, *, state_root, inventory=None)` 提供本地连接配置，后端负责在现场核实目标。示例见[扩展指南](../extensions.md)。
+本节约定当前框架调用后端的方式。PD2508 的控制流程仍在设计中。QEMU 已提供本机执行与可选工作机池。控制端通过 `register(registry, *, state_root, inventory=None)` 提供本地连接配置，后端负责在现场核实目标。示例见[扩展指南](../extensions.md)。
 
 ### 单次尝试
 
@@ -76,7 +76,7 @@ PD2508 的候选外短测可在控制端用带已知响应与时间的原始图�
 
 ## QEMU 的构建输入与执行回执
 
-计划按变体记录解析后的 XHyper 源码提交、工作树状态、构建配置、ABI/依赖、工具链、打包工具、目标平台与产物。若计划只掌握成品，可用散列标识该成品。要将数值归因到某个上游或候选提交，须取得构建端生成的回执，内容覆盖源提交与补丁、配置/工具链身份、`bundle.toml`、HYP `kernel.elf` 和 `kernel.bin` 的散列与 build ID、Manager 包、Host Image、外置 Host initrd，以及最终 `xhyper.img` 的散列和长度。对 Manager、Host、initrd 及多组件改动分别声明固定或允许变化。 [构建元数据](../../../xhyper/xtask/xkmake/src/image_metadata.rs#L76) · [bundle 实际核验](../../../xhyper/xtask/xkmake/src/build.rs#L1289)
+当前适配器采用下面的第二种交付方式。构建端对来自正常提交的成品做独立验证，工作机消费成品、打包回执和参数流。其他交付方式列作后续设计。比较两次提交时还应归档源提交、补丁状态、配置、工具链、打包工具、依赖与构建回执。[输入契约](../modules/qemu.md#准备输入)
 
 | 交付路径 | 适配器必须取得的证据 |
 | --- | --- |
@@ -90,17 +90,15 @@ PD2508 的候选外短测可在控制端用带已知响应与时间的原始图�
 
 ### 工作机资源、时间和收尾
 
-1. **认领本轮。** 解析池标识和已确认的工作机，申请 `hosts`、`alone=true`、本轮内存和独占资源。首期作业使用 `max_attempts=1`，由运行账本决定重试。使用 `(pool_instance, job_id, dispatch_no)` 关联池派发，其中编号从 `QP_ATTEMPT` 取得。另记实际工作机、Boot ID、实际槽位、包装进程与目标 QEMU 实例，资源输出按实际派发独立存放。池内独占覆盖本调度器的作业。外部用户、容器或同机负载需要单独观察。工作机列表为空时，记录对应计划格未启动及缺少的工作机绑定。 [池配置](../../../tools/qemu-pool/config.json) · [派发与实际尝试号](../../../tools/qemu-pool/qpd.py#L757)
-2. **分开排队、准备和启动。** 调度端记录入队/派发及其时钟，调度端用自身同一时钟计算排队时长。工作机以自己的单调时钟记录包装进程开始、取得槽、等待内存、scope 生效、实际 QEMU exec、有效 XHyper 引导标记、Host 就绪或首次响应。工作机上的资源校准/等待结束后再取模拟器启动起点。现有 `t_start/t_slot/t_run` 是秒级墙时。shim 可以等内存，把自身移入独立 scope，写空文件 `qemu-started` 后才 `exec` 实际程序。正式计时可由同一工作机观察实际 exec（匹配 PID、程序身份及同域时钟），或用即将 exec 的下界和首次验证 `/proc/<pid>/exe` 的上界夹住。标记缺失、exec 失败、过短进程或调度与工作机时钟未对齐时保留可证区间。 [槽内准备](../../../tools/qemu-pool/worker/inslot.sh#L35) · [真实 exec 边界](../../../tools/qemu-pool/worker/shim/qemu-system-aarch64#L38)
-3. **在实际限制下校准和采样。** 从 QEMU 自身 `/proc/<pid>/cgroup`、`mountinfo` 和 `status` 解析资源控制器及可见祖先。读取各级 `cpu.max`（配额/周期）、`cpuset.cpus.effective`、`cpuset.mems.effective`以及 v2 的 `memory.max`、`memory.high`、`memory.swap.max` 和实时用量。记录 vCPU 线程实际 TID、`/proc/<pid>/task/<tid>/status` 中的 `Cpus_allowed_list`，和采样窗口内可观察到的运行位置。若使用 QMP，可用对应的 vCPU 线程记录辅助归属。容器内碰到被隐藏的祖先时，向工作机侧采集器取有效限制。只有 v1 时按控制器映射读取等价项，无法取得的条件留有原因。名义配额和当前 PCPU 核心编号都不能单独代表整个窗口。
-4. **验证校准及窗口。** 在同一资源 scope、有效亲和性与配额内执行候选外的固定校验负载，记录完成字节、摘要、墙时、进程 CPU 时间和 `cpu.stat` 限流增量。一个实现位置是由池启动的本轮 exec 包装器，在 shim 完成 cgroup 放置后、实际 exec 前运行校准并记录身份，然后由固定绝对路径 exec 已验证的真实 QEMU。同一场景在所有版本以相同方式执行，校准污染冷态时改在独立同配置实例做，并在实际 QEMU 上再次核对限制。校准和正式样本采用相同的缓存准备顺序。shim 可能记录 `cgroup=none` 并继续。技术上即使 scope 创建成功也要复核实际进程及祖先。正式窗口定期采集 cgroup/工作机限流、内存事件、CPU/内存/I/O 压力、进程/线程调度等待及观察覆盖。动因可能是候选本身时保留原数据，只有可归属的外部干扰才影响对应环境指标。 [shim 的 scope 与失败分支](../../../tools/qemu-pool/worker/shim/qemu-system-aarch64#L44)
-5. **获取真实 Host 应答并退出。** 工作机在启动前准备独立串口输入、输出和原始字节游标。本地最小 initrd 的 `etc/inittab` 使用 `::askfirst:-/bin/sh`。收到本轮控制台激活提示后，先记录并发送换行激活 shell，再发送带本次操作标识与一次性挑战的请求，要求完整响应帧、挑战计算值、期望字节数、Host Boot ID 和命令原始状态。预期摘要不出现在发送的命令文本中，收包时核对完整行、方向、流身份与请求窗口。旧记录、命令回显、shell 提示符和仅有开始帧各自不足以结束该操作。正式测首次时，第一条合格请求兼作通道验证，固定工作量放到其后。从 exec 到首次有效应答的指标包括等待激活、发出挑战和返回正确响应，激活动作也保留独立时间。工作机标记串口收到字节的时刻。Host 进程 CPU 时间、Host 单调时钟和 QEMU 虚拟时钟各自记录。另行启用 `icount` 时保留独立计划和时间含义。用例完成后可由 Host 发起关机并观察其终点，或由控制器通过本次 QMP/监视器结束 QEMU。后者记录为模拟器收尾，分别保存 Host 最后状态、QMP 回执、实际 QEMU 子进程退出状态、包装器和池的退出事实。 [既有 Host 验证的串口与收尾](../../../xhyper/scripts/host-auto-boot.sh#L178)
+本机为默认路径。执行前取得工作机占用，复制并复验私有输入，在新会话中创建等待授权的进程。先写入启动身份，再放行 QEMU。观察到实际可执行文件与完整参数后开始计算首次响应时间。工作机池额外登记作业身份，排队时间单列。收尾必须核实进程已经停止。
 
-工作机失联后从原作业和实际尝试只读恢复。`HOST-LOST`、未启动的资源等待重派、用例提前退出和采集截止各留自己的原因。若池自动重派，则追加新的 bench 尝试，保留旧工作机上的未知状态。同一格可追溯到所有实际派发。现有调度器在同一 Boot ID 重新连上时会按作业目录里的 PID 向旧进程组发送信号，收据还需要证明操作对象的身份和实际终止。验收应覆盖池端自动收尾与 PID 复用。 [池的恢复语义](../../../tools/qemu-pool/qpd.py#L530) · [现有进程组清理](../../../tools/qemu-pool/qpd.py#L258) · [账本的资源恢复](execution.md)
+- [工作机与控制协议](../modules/qemu-worker.md)给出从命令交付到退出确认的实际端点。
+- [工作机隔离](../modules/qemu.md#隔离边界)与[采样口径](../modules/environment.md)说明跨控制器占用、分区准入和观测缺口。
+- [池派发契约](../modules/qemu-pool.md)说明如何恢复已经提交的作业。池内独占仍可能受到外部负载影响。
 
 ### QEMU 的一个完整计划格
 
-示例在同一工作机上轮换已合入版、候选版和历史版，三个区组共九格。以第二轮候选格为例，配对单元是 `round-2` 与实际工作机，另一个 worker 上重派的样本须重新评估。构建端提供 `candidate-bundle` 与固定 Manager、Host、initrd 的散列。池内启动器在槽中验证输入、校准实际 scope 并启动 QEMU。控制端取得实际 argv、exec 起点区间、引导标记与首条有效串口回执。一个可直接重放的固定工作量是让 Host 对预备好的 1,048,576 字节全零文件完整计算 SHA-256，期望值为 `30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58`。该例同时记录输入长度、实际完成量、输出摘要、原始退出和耗时。准备文件、要求的缓存状态与正式操作计时分开。可用的最小 initrd 已包含 BusyBox、`sha256sum`、`/sbin/init` 和串口 shell。只用这些工具即可先实现功能回执和工作机观测时延。需要更细精度的测项，在各变体相同的 initrd 中预置同一带版本探针，记录二进制散列、单位和采样开销。最后分别记录 Host 端与 QEMU 端收尾，在另一台机器离线按该区组回放比较。计划仅含一个变体时沿用相同回执。 [QEMU 计划](examples/qemu.json) · [首轮 QEMU 场景](../qemu-xhyper-baseline.md)
+`host.cpu.fixed` 每格启动独立的 Primary。工作机等待控制台激活并发送一次性算术挑战，核对 Boot ID 和在线 CPU。Host 探针准备 1 MiB 零输入，按冻结参数执行预热和计时，核验 SHA-256。工作机取得带完整性校验的输出，复核原 Host 和进程状态，结束模拟器。报告保留每轮读数、执行时间、CPU 时间和字节数。[工具定义](../modules/linux-probes.md)
 
 ## 短测与验收夹具
 

@@ -113,6 +113,7 @@ def _execute(request, directory, event, raw, result):
             result["facts"]["worker.cpus"] = sorted(cpus)
         if not _authorize_worker(child, identity_dir):
             raise ProtocolError("worker_identity_unavailable")
+        publish(identity_dir / "started.json", encoded({"operation_id": request["operation_id"]}))
         event("launch_authorized", **read_json(identity_dir / "worker.json"))
         os.write(write, b"1")
         started = _wait_exec(child, argv, executable, boot_deadline)

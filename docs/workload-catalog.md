@@ -31,7 +31,7 @@
 
 ## 为提交回归选择负载
 
-每份提交测量计划先核对身份、Profile 公平性和该场景的最小生命周期。PD2508 的最小范围含桌面 Guest。完整 QEMU CI 含 Host-only 与 Secondary Linux 两份计划，内存回收改动由 Secondary 用例覆盖。其余按改动范围从同一目录选择，比较时保留统一的负载版本。发布节点可以运行完整基线检查跨领域影响。
+每份提交测量计划先核对身份、Profile 公平性和该场景的最小生命周期。PD2508 的最小范围含桌面 Guest。QEMU 以 [Primary 性能](qemu-xhyper-baseline.md)为核心。Host-only 与 Secondary Linux 计划分开运行，后者从 Primary 观测 Guest 创建、关机和资源复用。其余按改动范围从同一目录选择，比较时保留统一的负载版本。发布节点可以运行完整基线检查跨领域影响。
 
 | 改动范围 | 优先选择的负载和观察指标 |
 | --- | --- |

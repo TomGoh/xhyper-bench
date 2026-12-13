@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "scenario": "qemu.host-interference",
+  "variants": {
+    "reference": {
+      "target": "worker",
+      "artifact_set": "reference",
+      "variant_conditions": {
+        "guest.mode": "absent"
+      }
+    },
+    "candidate": {
+      "target": "worker",
+      "artifact_set": "reference",
+      "variant_conditions": {
+        "guest.mode": "cpu"
+      }
+    }
+  },
+  "cases": [
+    {
+      "case_id": "host.cpu.integer",
+      "case_version": 1,
+      "parameters": {
+        "seconds": 10,
+        "copies": 1
+      },
+      "timeout_s": 600
+    }
+  ],
+  "blocks": [
+    {
+      "block_id": "round-1",
+      "variant_order": [
+        "reference",
+        "candidate"
+      ]
+    },
+    {
+      "block_id": "round-2",
+      "variant_order": [
+        "candidate",
+        "reference"
+      ]
+    }
+  ],
+  "pairing": "paired",
+  "independent_unit": "block",
+  "max_attempts_per_slot": 1
+}

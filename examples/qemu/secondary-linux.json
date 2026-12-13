@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "scenario": "qemu.secondary-linux",
+  "variants": {
+    "reference": {
+      "target": "worker",
+      "artifact_set": "reference"
+    },
+    "candidate": {
+      "target": "worker",
+      "artifact_set": "candidate"
+    }
+  },
+  "cases": [
+    {
+      "case_id": "host.vm.lifecycle",
+      "case_version": 1,
+      "parameters": {
+        "guest_mem_mib": 256,
+        "vcpus": 2,
+        "touch_mib": 64,
+        "shutdown_mode": "guest-poweroff-force"
+      }
+    }
+  ],
+  "blocks": [
+    {
+      "block_id": "round-1",
+      "variant_order": [
+        "reference",
+        "candidate"
+      ]
+    },
+    {
+      "block_id": "round-2",
+      "variant_order": [
+        "candidate",
+        "reference"
+      ]
+    }
+  ],
+  "pairing": "paired",
+  "independent_unit": "block",
+  "max_attempts_per_slot": 1
+}
