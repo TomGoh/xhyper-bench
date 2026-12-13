@@ -35,7 +35,7 @@ def resolve_plan(author: dict, inventory: dict, registry: Registry) -> dict:
     cases = resolve_cases(author, scenario, registry)
     variants, templates = bind_variants(author, inventory, scenario, cases, registry.profiles)
     slots = schedule_slots(templates, author['blocks'], author['pairing'])
-    return copy.deepcopy(dict(
+    plan = copy.deepcopy(dict(
         schema_version=1, plan_id=str(uuid.uuid4()), scenario=scenario.name,
         scenario_sha256=descriptor_digest(scenario.descriptor), analysis_set=scenario.analysis_set,
         pairing=author['pairing'], independent_unit=scenario.independent_unit,
@@ -43,3 +43,9 @@ def resolve_plan(author: dict, inventory: dict, registry: Registry) -> dict:
         variants=variants, cases=[case.record for case in cases],
         max_attempts_per_slot=author.get('max_attempts_per_slot', 1), slots=slots,
     ))
+    # 允许后端在取得资源前校验跨格约束，禁止依赖实际设备或修改冻结输入。
+    for name in dict.fromkeys(slot['adapter'] for slot in slots):
+        validate = getattr(registry.adapters[name], 'validate_plan', None)
+        if callable(validate):
+            validate(copy.deepcopy(plan))
+    return plan

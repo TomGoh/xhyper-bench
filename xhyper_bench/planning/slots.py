@@ -4,7 +4,7 @@
 """
 from .inventory import case_capabilities, exclusive_resources, resolve_artifact, resolve_target
 from .profiles import resolve_profiles
-from .validation import fail, lookup
+from .validation import checked_value, fail, lookup
 
 
 def _check_metric_bindings(case, conditions, artifact, path):
@@ -16,6 +16,20 @@ def _check_metric_bindings(case, conditions, artifact, path):
             if missing:
                 location = f"{path}.{case.record['case_id']}.metrics.{name}.{field}"
                 fail(location, f'unknown names {missing}')
+
+
+def _variant_conditions(binding, scenario, profiles, path):
+    """场景声明被测变量，计划给出逐变体取值。它们必须有读回且允许组内变化。"""
+    specs = scenario.descriptor.get('variant_conditions', {})
+    requested = binding.get('variant_conditions', {})
+    if requested.keys() != specs.keys():
+        fail(path, f'expected conditions {sorted(specs)}')
+    for key in requested:
+        if scenario.condition_policy.get(key) != 'allowed_to_vary':
+            fail(path, f'{key} must be allowed_to_vary')
+        if any(key in profile['settings'] for profile in profiles.values()):
+            fail(path, f'{key} also declared in profile')
+    return {k: checked_value(v, specs[k], f'{path}.{k}') for k, v in requested.items()}
 
 
 def bind_variants(author, inventory, scenario, cases, profiles):
@@ -48,18 +62,26 @@ def bind_variants(author, inventory, scenario, cases, profiles):
         role_profiles = resolve_profiles(profiles, scenario, author, target)
         artifact = resolve_artifact(artifact_key, lookup(artifacts, artifact_key, f'{path}.artifact_set'))
         resolved[variant] = dict(target=target_key, target_id=stable_id, artifact_set=artifact_key, artifact=artifact)
+        factors = _variant_conditions(binding, scenario, role_profiles, f'{path}.variant_conditions')
+        if factors:
+            resolved[variant]['variant_conditions'] = factors
         templates[variant] = []
         conditions = set(scenario.condition_policy)
         for profile in role_profiles.values():
             conditions.update(profile.get('settings', {}))
         for case in cases:
             _check_metric_bindings(case, conditions, artifact, path)
+            for metric in case.record['metrics'].values():
+                if factors.keys() & set(metric.get('required_conditions', ())):
+                    fail(path, 'a comparison variable cannot also be required to match')
             required, missing = case_capabilities(case.descriptor, target, scenario.roles)
             resources = exclusive_resources(target_key, target, scenario.descriptor, case.descriptor, aliases)
             templates[variant].append(dict(**case.record, target_id=stable_id, variant_id=variant,
                                            profiles=role_profiles, artifact=artifact, resources=resources,
                                            condition_policy=scenario.condition_policy, observers=scenario.observers,
                                            capabilities=required, missing_capabilities=missing))
+            if factors:
+                templates[variant][-1]['variant_conditions'] = factors
     return resolved, templates
 
 

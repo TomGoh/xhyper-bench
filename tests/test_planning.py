@@ -338,3 +338,23 @@ class PlannerTests(unittest.TestCase):
         del self.inventory["artifact_sets"]["b"]["components"]
         with self.assertRaisesRegex(PlanError, "variants.b.*required_components"):
             self.plan()
+
+    def test_freeze_variant_conditions(self):
+        scene = self.registry.scenarios['test']
+        scene['condition_policy']['guest.mode'] = 'allowed_to_vary'
+        scene['variant_conditions'] = {'guest.mode': {'type': 'enum', 'values': ['cpu', 'idle']}}
+        with self.assertRaises(PlanError):
+            self.plan()
+        for name, mode in [('a', 'cpu'), ('b', 'idle')]:
+            self.author['variants'][name]['variant_conditions'] = {'guest.mode': mode}
+        plan = self.plan()
+        self.assertEqual(plan['slots'][0]['variant_conditions'], {'guest.mode': 'idle'})
+        self.assertEqual(plan['variants']['a']['variant_conditions'], {'guest.mode': 'cpu'})
+        for value in ['invalid', False]:
+            self.author['variants']['b']['variant_conditions']['guest.mode'] = value
+            with self.assertRaises(PlanError):
+                self.plan()
+        self.author['variants']['b']['variant_conditions']['guest.mode'] = 'idle'
+        self.author['condition_policy'] = {'guest.mode': 'must_match'}
+        with self.assertRaises(PlanError):
+            self.plan()

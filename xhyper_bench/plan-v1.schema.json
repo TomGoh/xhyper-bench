@@ -15,7 +15,11 @@
         "required": ["target", "artifact_set"],
         "properties": {
           "target": {"$ref": "#/$defs/name"},
-          "artifact_set": {"$ref": "#/$defs/name"}
+          "artifact_set": {"$ref": "#/$defs/name"},
+          "variant_conditions": {
+            "type": "object", "propertyNames": {"$ref": "#/$defs/name"},
+            "additionalProperties": {"type": ["string", "integer", "number", "boolean"]}
+          }
         }
       }
     },

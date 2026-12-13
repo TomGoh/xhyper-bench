@@ -1893,3 +1893,20 @@ class ReportingTest(unittest.TestCase):
         for command in (report, trend):
             with self.assertRaisesRegex(ValueError, "finite floating-point range"):
                 command([snapshot], "A")
+
+    def test_variant_factors_must_be_observed_without_splitting_pairs(self):
+        self.snap["plan"]["condition_policy"]["guest.mode"] = "allowed_to_vary"
+        for variant, mode, value in [("a", "absent", 4), ("b", "idle", 7)]:
+            slot = self.slot(variant, "b1")
+            for table in (self.snap, self.snap["plan"]):
+                table["slots"][-1]["variant_conditions"] = {"guest.mode": mode}
+            self.snap["plan"]["variants"][variant]["variant_conditions"] = {"guest.mode": mode}
+            self.attempt(slot, value)
+            self.snap["checks"].append(dict(self.snap["checks"][-1], key="guest.mode", value=mode))
+        rows = list(classify_observations(self.snap))
+        self.assertEqual(rows[0][0], rows[1][0])
+        self.assertEqual([r["exclusions"] for _, r in rows], [[], []])
+        self.snap["checks"][-1]["value"] = "cpu"
+        self.assertIn("guest.mode", list(classify_observations(self.snap))[-1][1]["exclusions"])
+        self.snap["checks"].pop()
+        self.assertEqual(list(classify_observations(self.snap))[-1][1]["eligibility"], "undetermined")

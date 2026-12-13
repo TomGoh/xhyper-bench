@@ -87,6 +87,8 @@ def _planned_key(plan, slot, metric_id, definition):
     unit_kind = UNIT_ALIASES.get(raw_unit)
     return {
         "scenario": plan.get("scenario"),
+        "variant_conditions": {name: variant["variant_conditions"]
+                               for name, variant in plan["variants"].items() if variant.get("variant_conditions")},
         "analysis_set": plan.get("analysis_set", "primary"),
         "observers": plan.get("observers", []),
         "adapter": slot.get("adapter"),

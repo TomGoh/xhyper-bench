@@ -219,6 +219,7 @@ def inspect_targets(plan: dict, adapters: Mapping[str, object]) -> dict:
             slot.get("case_version"),
             encoded(slot.get("profiles", {})),
             encoded(slot.get("parameters", {})),
+            encoded(slot.get("variant_conditions", {})),
             encoded(artifact.get("components")),
         )
         if cache_key not in probe_cache:

@@ -228,8 +228,13 @@ def _classify(row, slot, attempt, plan, checks, conflicted_paths):
         definition = {}
     policy = plan["condition_policy"].copy()
     policy.update(dict.fromkeys(definition.get("required_conditions", ()), "must_match"))
+    settings = _profile_settings(slot)
+    # 变体内部必须与自己的预期值一致，比较签名中保留可配对性。
+    factors = slot.get("variant_conditions", {})
+    for key, expected in factors.items():
+        settings[key] = (key.split(".", 1)[0], {"value": expected, "enforcement": "required"})
     conditions, missing, conflicts, degraded = _conditions(
-        checks, policy, row, conflicted_paths, _profile_settings(slot),
+        checks, policy, row, conflicted_paths, settings,
     )
     if not registered:
         conflicts.append("unregistered_metric")
@@ -295,7 +300,7 @@ def _classify(row, slot, attempt, plan, checks, conflicted_paths):
     )
     signature["clock_type"] = (clock_domain or "").split("@", 1)[0]
     unit_id = _replication_unit_id(unit_kind, slot, attempt) if unit_kind else None
-    return signature, {**row, "slot_id": slot["slot_id"], "block_id": slot["block_id"],
+    return signature, {**row, "variant_conditions": factors, "slot_id": slot["slot_id"], "block_id": slot["block_id"],
                        "instance_id": instance_id, "variant_id": slot["variant_id"],
                        "actual_target_id": attempt.get("actual_target_id"),
                        "host_boot_id": attempt.get("host_boot_id"),
