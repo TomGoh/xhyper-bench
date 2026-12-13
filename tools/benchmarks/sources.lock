@@ -1,0 +1,9 @@
+c7d0463d9e7e96d2e026090df799ab7c16c2bf93b318ce4e1e9f1b8df2f5c165 unixbench.tar.gz https://codeload.github.com/kdlucas/byte-unixbench/tar.gz/986b674a1e50eedd944bc08d6bdc8be925b2bc65
+c769a6cf9bdd4d3d4ff7eccb6ec0d4484102cbde2a041b891a7dd63541432350 lmbench.tar.gz https://codeload.github.com/intel/lmbench/tar.gz/106eafd753226d10bfe5b542392bce44c06f3adb
+c388924eb140fda95f534cdb808ae7f1f8ebb18da41d8aec1b512a3c8d303c9b stream.c https://raw.githubusercontent.com/jeffhammond/STREAM/6703f7504a38a8da96b353cadafa64d3c2d7a2d3/stream.c
+36edab0e9b8eea4c2dc8473a24fddda2efdf3e6b8db41805a3fc06479fa5e31f schbench.c https://git.kernel.org/pub/scm/linux/kernel/git/mason/schbench.git/plain/schbench.c?id=6300b8f3a8922c61ea6bb2cdfa1901a42c0cc6fc
+2c7962842ee8b6e3ffc975e26745dd438812a7218a5faa95bc6a28b96abb0b23 rt-tests_2.10.orig.tar.gz https://deb.debian.org/debian/pool/main/r/rt-tests/rt-tests_2.10.orig.tar.gz
+5893d10043918ed5d730ac1c6a54dd4e3f781166b809cbd43e43b2e576e4a5db libnuma-dev_2.0.16-1_amd64.deb https://deb.debian.org/debian/pool/main/n/numactl/libnuma-dev_2.0.16-1_amd64.deb
+9e5574c38c85afffb11d76b56d6bb67b4f84aa14b96034506bf893fa49f32a84 libnuma-dev_2.0.16-1_arm64.deb https://deb.debian.org/debian/pool/main/n/numactl/libnuma-dev_2.0.16-1_arm64.deb
+03326473eed54ffa27efae19aa5d6aeb402930968f869f318445513093691d55 libtirpc-dev_1.3.3+ds-1_amd64.deb https://deb.debian.org/debian/pool/main/libt/libtirpc/libtirpc-dev_1.3.3+ds-1_amd64.deb
+bec1ab917db9f30e08e209281ce5f073a2d4f7ac43aabb658780fccaa822341a libtirpc-dev_1.3.3+ds-1_arm64.deb https://deb.debian.org/debian/pool/main/libt/libtirpc/libtirpc-dev_1.3.3+ds-1_arm64.deb
