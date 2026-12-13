@@ -3,7 +3,6 @@ import argparse
 import os
 from pathlib import Path
 import shutil
-import tempfile
 import threading
 from uuid import UUID
 
@@ -31,6 +30,13 @@ def stop(directory, operation_id, timeout):
     state = kill_recorded_worker(directory / "qemu-process", timeout_s=timeout)
     if state == "held_unknown":
         return state
+    private = directory / "boot-inputs"
+    if private.is_symlink():
+        return "held_unknown"
+    if private.exists():
+        for name in ("xhyper.img", "host-initrd.img"):
+            (private / name).unlink(missing_ok=True)
+        private.rmdir()
     isolation.release(operation_id, isolation.owner(directory))
     return "verified"
 
@@ -126,17 +132,17 @@ def execute(request, directory):
                       code_sha256=request["code_sha256"], worker_id=machine, **dispatch)
         publish(directory / "launch.json", encoded(launch))
         # A replacement of the build path cannot change the bytes booted by this attempt.
-        with tempfile.TemporaryDirectory(dir=directory) as scratch:
-            private = Path(scratch)
-            for name, key in (("xhyper.img", "image"), ("host-initrd.img", "host_initrd")):
-                dest = private / name
-                shutil.copyfile(root / name, dest)
-                dest.chmod(0o400)
-                if sha256(dest) != actual["components"][key]:
-                    raise ValueError("input changed during staging")
-            payload = dict(request, argv=relocate(argv, private, launcher),
-                           actual_artifact_sha256=actual["sha256"], actual_artifact_components=actual["components"])
-            result = _run_monitored(payload, directory, claim)
+        private = directory / "boot-inputs"
+        private.mkdir(mode=0o700)
+        for name, key in (("xhyper.img", "image"), ("host-initrd.img", "host_initrd")):
+            dest = private / name
+            shutil.copyfile(root / name, dest)
+            dest.chmod(0o400)
+            if sha256(dest) != actual["components"][key]:
+                raise ValueError("input changed during staging")
+        payload = dict(request, argv=relocate(argv, private, launcher),
+                       actual_artifact_sha256=actual["sha256"], actual_artifact_components=actual["components"])
+        result = _run_monitored(payload, directory, claim)
         if sha256(binary) != actual["components"]["qemu"]:
             raise ValueError("emulator changed during run")
     finally:

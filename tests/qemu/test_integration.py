@@ -195,3 +195,22 @@ class Integration(unittest.TestCase):
                 patch.object(isolation, "_cpu_domain", return_value=({0, 1}, {0, 1})):
             with self.assertRaisesRegex(ValueError, "SMT"):
                 isolation.reservation([1], "partitioned")
+
+    def test_recovery_removes_private_copies_only_after_stop(self):
+        operation = str(uuid4())
+        directory = self.root / "interrupted"
+        copies = directory / "boot-inputs"
+        copies.mkdir(parents=True)
+        for name in ("xhyper.img", "host-initrd.img"):
+            (copies / name).write_bytes(b"private copy")
+        log = directory / "console.log"
+        log.write_bytes(b"keep")
+        claim = dict(mode="exclusive", cpus=[0])
+        self.assertTrue(isolation.acquire(operation, claim, isolation.owner(directory)))
+        with patch.object(dispatch, "kill_recorded_worker", return_value="held_unknown"):
+            self.assertEqual(dispatch.stop(directory, operation, 1), "held_unknown")
+            self.assertTrue(copies.exists())
+        self.assertEqual(dispatch.stop(directory, operation, 1), "verified")
+        self.assertFalse(copies.exists())
+        self.assertEqual(log.read_bytes(), b"keep")
+        self.assertTrue(isolation.available(claim))
