@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from xhyper_bench.qemu.console import ProtocolError
-from xhyper_bench.qemu.lifecycle import _load_result, exercise
+from xhyper_bench.qemu.lifecycle import GuestEndpoints, _load_result, exercise
 from xhyper_bench.qemu.worker import run
 
 _BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -43,7 +43,18 @@ for line in sys.stdin:
     if mode == "replay":
         buffer = buffer.replace('"$xbhash"\n', '"%s"\n' % ("a" * 64))
     buffer = buffer.replace('LC_ALL=C /bin/sh -c "$xbcmd"', 'LC_ALL=C /bin/sh -c "pidof() { return 1; }; $xbcmd"')
-    response = subprocess.check_output(["/bin/sh", "-c", buffer], text=True)
+    if "/proc/misc" in buffer:
+        buffer = buffer.replace('LC_ALL=C /bin/sh -c "pidof() { return 1; }; $xbcmd"', "echo 218" if mode != "driver" else "true")
+    if mode == "stall" and "XHB_PROGRESS=" in buffer:
+        nonce = buffer.split("XHB_PROGRESS=")[1].split()[0]
+        emit("ignored XHB_STAGE " + nonce + " 1 9 CREATE 1 - - 0\n")
+        emit("XHB_STAGE wrong 1 9 CREATE 1 - - 0\n")
+        emit("XHB_STAGE " + nonce + " 1 9 CREATE 1 - - 0\n")
+        import time
+        time.sleep(30)
+    if mode == "stall" and "/sbin/crosvm" in buffer:
+        buffer = buffer.replace('LC_ALL=C /bin/sh -c "pidof() { return 1; }; $xbcmd"', "true")
+    response = subprocess.check_output(["/bin/sh", "-c", buffer]).decode()
     if mode == "timeout":
         import time
         time.sleep(30)
@@ -61,6 +72,7 @@ class WorkerTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.request = {
+            "kernel_release": os.uname().release,
             "operation_id": "job1", "payload_sha256": "b" * 64, "worker_id": "fixture",
             "actual_artifact_sha256": "a" * 64, "actual_artifact_components": {},
             "slot": {"case_id": "host.boot", "timeout_s": 3, "stage_timeouts": {"boot_s": 3}},
@@ -72,6 +84,7 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(result["completed"], result)
         self.assertEqual(result["cleanup_state"], "verified")
         self.assertEqual(result["host_boot_id"], _BOOT)
+        self.assertIs(result["facts"]["host.driver.xhyper"], True)
         self.assertGreater(result["values"]["host.boot.exec_to_response_ns"], 0)
         self.assertEqual(json.loads((self.root / "result.json").read_text()), result)
         events = [json.loads(x) for x in (self.root / "events.jsonl").read_text().splitlines()]
@@ -79,6 +92,34 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(events[-1]["kind"], "emulator_stop")
         with self.assertRaises(FileExistsError):
             run(self.request, self.root)
+
+    def test_primary_identity_and_driver(self):
+        self.request["kernel_release"] = "wrong-release"
+        result = run(self.request, self.root / "kernel")
+        self.assertEqual(result["reason_code"], "host_kernel_mismatch")
+        self.request["kernel_release"] = os.uname().release
+        self.request["argv"][-1] = "driver"
+        result = run(self.request, self.root / "driver")
+        self.assertEqual(result["reason_code"], "host_driver_missing")
+
+    def test_never_trim_original_carriage_returns(self):
+        self.request["slot"]["case_id"] = "host.cpu.fixed"
+        self.request["command"] = ["printf", r"first\r\nsecond\r\r\nlast\r"]
+        result = run(self.request, self.root)
+        self.assertTrue(result["completed"], result)
+        self.assertEqual((self.root / "stdout.txt").read_bytes(), b"first\r\nsecond\r\r\nlast\r")
+
+    def test_timeout_retains_only_current_progress(self):
+        self.request["slot"].update(case_id="host.vm.lifecycle", timeout_s=.6, parameters={})
+        self.request["argv"][-1] = "stall"
+        result = run(self.request, self.root)
+        self.assertEqual(result["reason_code"], "timeout")
+        self.assertEqual(result["last_endpoint"]["stage"], "CREATE")
+        start = result["last_endpoint"]["offset"]
+        self.assertTrue((self.root / "console.log").read_bytes()[start:].startswith(b"XHB_STAGE "))
+        self.assertEqual(result["values"], {})
+        events = [json.loads(x) for x in (self.root / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([e["stage"] for e in events if e["kind"] == "guest_endpoint"], ["CREATE"])
 
     def test_resources(self):
         self.request["slot"]["case_id"] = "host.resources"
@@ -170,7 +211,15 @@ class GuestTests(unittest.TestCase):
             script.records = iter(("", "", f"XHB_VM 10 {_GUEST} 1 30 50 60 0\n"
                                    f"XHB_VM 11 {second} 75 96 98 111 0\n", _BOOT))
             slot = {"case_id": "host.vm.lifecycle", "parameters": {}}
-            result = {"facts": {}, "host_boot_id": _BOOT, "values": {}}
+            result = {"facts": {"host.kernel.release": "klinux"}, "host_boot_id": _BOOT,
+                      "values": {}, "operation_id": "first"}
+            script.endpoints = GuestEndpoints(result, lambda *a, **k: None)
+            for seq, boot, times in [(1, _GUEST, [1, 2, 3, 30, 35, 50, 53, 54, 60]),
+                                     (2, _GUEST2, [75, 76, 77, 96, 97, 98, 99, 100, 111])]:
+                for stage, timestamp in zip(GuestEndpoints.ORDER, times):
+                    identity = "- -" if stage in ("CREATE", "SHELL", "REQUEST_SENT") else boot + " klinux"
+                    value = 64 << 20 if stage == "LOADED" else 0
+                    script.endpoints.observe("n", f"{seq} {seq+9} {stage} {timestamp} {identity} {value}")
             if second == _GUEST:
                 with self.assertRaises(ProtocolError):
                     exercise(script, slot, None, None, result)
@@ -180,15 +229,50 @@ class GuestTests(unittest.TestCase):
                                                      "host.vm.poweroff_to_exit_ns": 10,
                                                      "host.vm.turnaround_ns": 46})
 
+    def test_absent_and_integer_use_identical_timed_wrapper(self):
+        from unittest.mock import Mock
+
+        for name, conditions in (("host.cpu.integer", {}), ("host.cpu.fixed", {"guest.mode": "absent"})):
+            channel = Mock()
+            proof = "XHB_LOAD absent 10 100 0 0 0 0 0 0\nXHB_WORKLOAD_OUTPUT\nvalue"
+            channel.execute.side_effect = [("", 0), ("", 0), (proof, 0), (_BOOT, 0)]
+            result = dict(facts={}, host_boot_id=_BOOT)
+            slot = dict(case_id=name, variant_conditions=conditions)
+            self.assertEqual(exercise(channel, slot, ["tool"], 1, result), "value")
+            argv = channel.execute.call_args_list[2].args[0]
+            self.assertEqual(argv, ["/sbin/bench-guest-control", "absent", "256", "0", "tool"])
+            self.assertEqual(result["facts"]["workload.elapsed_ns"], 90)
+            self.assertNotIn("guest_instance_id", result)
+
+    def test_guest_kernel_must_match_primary(self):
+        result = dict(facts={"host.kernel.release": "klinux"}, host_boot_id=_BOOT, operation_id="op")
+        listener = GuestEndpoints(result, lambda *a, **k: None)
+        for i, stage in enumerate(GuestEndpoints.ORDER[:3], 1):
+            listener.observe("n", f"1 3 {stage} {i} - - 0")
+        with self.assertRaisesRegex(ProtocolError, "guest_kernel_mismatch"):
+            listener.observe("n", f"1 3 READY 4 {_GUEST} other 0")
+
     def test_interference_requires_verified_progress(self):
-        data = (f"XHB_VM 1 {_GUEST} 1 30 300000000 400000000 0\n"
-                "XHB_LOAD memory 40 200000000 11 210 0 67108864 50 130000000\n"
+        data = (f"XHB_VM 1 {_GUEST} 1 30 3300000000 4000000000 0\n"
+                "XHB_SAMPLE 1 100000000 200000000 11\n"
+                "XHB_SAMPLE 2 1100000000 1200000000 110\n"
+                "XHB_SAMPLE 3 2100000000 2200000000 210\n"
+                "XHB_LOAD memory 40 3000000000 11 210 0 67108864 100000000 2200000000\n"
                 "XHB_WORKLOAD_OUTPUT\n1234")
-        self.assertEqual(_load_result(data, "memory", _BOOT), (_GUEST, "1234"))
-        for old, new in (("11 210", "11 11"), ("11 210", "11 12"), ("50 130000000", "10 130000000"),
-                         ("50 130000000", "50 210000000"), ("40 200000000", "40 500000000")):
+        facts = {}
+        self.assertEqual(_load_result(data, "memory", _BOOT, facts=facts), (_GUEST, "1234"))
+        self.assertEqual(facts["guest.progress_batches"], 199)
+        self.assertEqual(facts["guest.covered_thirds"], 3)
+        for old, new in (("11 210", "11 11"), ("1200000000 110", "1200000000 12"),
+                         ("1200000000 110", "1200000000 210"), ("40 3000000000", "40 5000000000")):
             with self.assertRaises(ProtocolError):
                 _load_result(data.replace(old, new), "memory", _BOOT)
+        stale = (f"XHB_VM 1 {_GUEST} 1 30 21000000000 22000000000 0\n"
+                 "XHB_SAMPLE 1 8000000 140000000 11\nXHB_SAMPLE 2 245000000 395900000 10859\n"
+                 "XHB_LOAD cpu 40 20049300000 11 10859 0 0 8000000 395900000\n"
+                 "XHB_WORKLOAD_OUTPUT\n1234")
+        with self.assertRaisesRegex(ProtocolError, "insufficient_progress_samples"):
+            _load_result(stale, "cpu", _BOOT)
 
     def test_cycle_excludes_warmup_and_trailing_creation(self):
         data = (f"XHB_VM 1 {_GUEST} 1 10 15 19 0\n"

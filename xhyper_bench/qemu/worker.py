@@ -9,7 +9,7 @@ import time
 from ..files import encoded, mkdir_durable, publish, read_json
 from ..local.supervisor import _authorize_worker, _stop_child
 from .console import Console, ProtocolError
-from .lifecycle import exercise
+from .lifecycle import GuestEndpoints, exercise
 
 
 # The gate runs in the new process session. The kernel stops the emulator if
@@ -85,7 +85,6 @@ def _execute(request, directory, event, raw, result):
     stop_s = limits.get("stop_s", 5)
     identity_dir = directory / "qemu-process"
     mkdir_durable(identity_dir)
-    read, write = os.pipe()
     child = None
     cpus = request.get("cpus")
     if cpus is not None and (
@@ -102,6 +101,7 @@ def _execute(request, directory, event, raw, result):
             if str(child.pid) not in masks or any(set(mask) != set(cpus) for mask in masks.values()):
                 raise ProtocolError("emulator_affinity_changed")
 
+    read, write = os.pipe()
     try:
         child = subprocess.Popen([sys.executable, "-I", "-B", "-c", _GATE, str(read), str(os.getpid()), *argv],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -126,8 +126,16 @@ def _execute(request, directory, event, raw, result):
         if slot["case_id"] == "host.boot":
             result["values"]["host.boot.exec_to_response_ns"] = response - started
 
+        if request.get("kernel_release") != release:
+            raise ProtocolError("host_kernel_mismatch")
+        channel.endpoints = GuestEndpoints(result, event)
         snapshot("placement_before")
         deadline = time.monotonic() + slot["timeout_s"]
+        minor, status = channel.execute("awk '$2==\"xhyper\" {print $1}' /proc/misc", deadline)
+        if status or not minor.strip().isdecimal():
+            raise ProtocolError("host_driver_missing")
+        result["facts"]["host.driver.xhyper"] = True
+        event("host_driver", minor=int(minor.strip()))
         output = exercise(channel, slot, request.get("command"), deadline, result)
         snapshot("placement_after")
         if child.poll() is not None:

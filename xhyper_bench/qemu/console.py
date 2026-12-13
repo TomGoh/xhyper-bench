@@ -44,6 +44,7 @@ class Console:
         self.log = log
         self.event = event
         self.pending = bytearray()
+        self.endpoints = None
 
     def _read(self, deadline):
         ready, _, _ = select.select([self.reader], [], [], _remaining(deadline))
@@ -77,7 +78,7 @@ class Console:
         return line
 
     def _line(self, deadline):
-        return self._until(b"\n", deadline).rstrip(b"\r")
+        return self._until(b"\n", deadline).removesuffix(b"\r")
 
     def activate(self, deadline):
         self._until(b"Please press Enter to activate this console.", deadline)
@@ -117,12 +118,14 @@ class Console:
         # Buffer output on the Host before transmission. Unsolicited kernel
         # messages during the run cannot masquerade as lines from the tool.
         # FD 9 carries live diagnostics only for dedicated helper debug builds.
-        auxiliary = "9>&1 " if command.startswith("/sbin/bench-guest-control ") else ""
+        helper = command.startswith("/sbin/bench-guest-control ")
+        auxiliary = "9>&1 " if helper else ""
+        progress = f"XHB_PROGRESS={nonce} " if helper else ""
         script = (
             f"mkdir -p /tmp; xbout=/tmp/xhb-{nonce}; "
             'xbhash=$(printf %s "$xbcmd" | sha256sum); xbhash=${xbhash%% *}; '
             f'if [ "$xbhash" = {expected} ]; then '
-            f'LC_ALL=C /bin/sh -c "$xbcmd" {auxiliary}>"$xbout" 2>&1; xbrc=$?; '
+            f'{progress}LC_ALL=C /bin/sh -c "$xbcmd" {auxiliary}>"$xbout" 2>&1; xbrc=$?; '
             'else : >"$xbout"; xbrc=125; fi\n'
             'xbsum=$(sha256sum "$xbout"); '
             f"printf '\\nXHB BEGIN %s\\n' {nonce}; "
@@ -133,8 +136,14 @@ class Console:
         self._send(script.encode("ascii"), deadline)
         begin = f"XHB BEGIN {nonce}".encode("ascii")
         end = re.compile(rb"XHB END " + nonce.encode("ascii") + rb" ([0-9]{1,3}) ([0-9a-f]{64}) ([0-9a-f]{64})")
-        while self._line(deadline) != begin:
-            pass
+        prefix = f"XHB_STAGE {nonce} ".encode("ascii")
+        while True:
+            offset = self.log.tell() - len(self.pending)
+            line = self._line(deadline)
+            if line == begin:
+                break
+            if helper and line.startswith(prefix) and self.endpoints is not None:
+                self.endpoints.observe(nonce, line[len(prefix):].decode("ascii"), offset=offset)
         self.event("output_begin", nonce=nonce)
         body = bytearray()
         while True:
