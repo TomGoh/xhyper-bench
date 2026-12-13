@@ -12,10 +12,63 @@ from ..export.reader import latest_snapshots
 from ..files import encoded
 from .coverage import snapshot_status, summarize_coverage
 from .estimators import summarize_group
+from .numeric import median, percent
 from .observations import classify_observations
 
 
-ANALYSIS_RULES_VERSION = 3
+ANALYSIS_RULES_VERSION = 4
+
+
+def experiment_kind(plan):
+    """由冻结产物及变体因素识别对照。旧快照缺乏必要信息时，不能推断为版本比较。"""
+    variants = plan["variants"]
+    if not plan.get("scenario", "").startswith("qemu."):
+        return "generic"
+    if len(variants) == 1:
+        return "single"
+    if not variants:
+        return "unknown"
+    cells = [(v.get("artifact", {}).get("sha256"), v.get("variant_conditions", {}).get("guest.mode", "absent"))
+             for v in variants.values()]
+    images, modes = map(set, zip(*cells))
+    if None not in images:
+        if len(cells) == 2 and modes == {"absent"}:
+            return "aa" if len(images) == 1 else "ab"
+        if (len(modes) == 2 and "absent" in modes and len(images) in (1, 2)
+                and len(set(cells)) == len(cells) == 2 * len(images)):
+            return "guest" if len(images) == 1 else "cross"
+    return "unknown"
+
+
+def _order_sensitivity(contrast, rows, candidate, reference, issued):
+    """只按实际首试派发顺序分层，保留不明顺序和非点值的配对数。"""
+    starts, references = {}, defaultdict(list)
+    for row in rows:
+        if row["exclusions"]:
+            continue
+        key = row["block_id"], row["actual_target_id"]
+        variant = row["variant_id"]
+        starts[(*key, variant)] = issued.get(row["attempt_id"])
+        if variant == reference and row["observation_kind"] == "point":
+            references[key].append(row["value"])
+    strata = {"reference_first": [], "candidate_first": [], "unknown": []}
+    for pair in contrast["pairs"]:
+        key = pair["block_id"], pair["actual_target_id"]
+        a, b = (starts.get((*key, variant)) for variant in (reference, candidate))
+        order = "unknown" if a is None or b is None or a == b else (
+            "reference_first" if a < b else "candidate_first")
+        pair["order"] = order
+        if contrast["relative_percent"] is not None:
+            pair["relative_percent"] = percent(pair["difference"]["value"], median(references[key]))
+        strata[order].append(pair)
+    result = {}
+    for order, pairs in strata.items():
+        points = [p["difference"]["value"] for p in pairs if p["difference"]["kind"] == "point"]
+        relative = [p["relative_percent"] for p in pairs if "relative_percent" in p]
+        result[order] = dict(pairs=len(pairs), point_pairs=len(points),
+                             median_difference=median(points) if points else None,
+                             median_relative_percent=median(relative) if relative else None)
+    return result
 
 
 def matches_reference_binding(plan_id, variant_id, sha, reference):
@@ -81,6 +134,17 @@ def _plan_report(snapshot, path, reference):
         groups[encoded(signature)].append(observation)
         observations.append(observation)
     coverage, variant_coverage = summarize_coverage(snapshot, observations)
+    issued = {}
+    for event in snapshot.get("events", []):
+        if event.get("kind") == "issued" and event.get("attempt_id"):
+            issued[event["attempt_id"]] = event.get("event_seq")
+    summaries = []
+    for key, rows in sorted(groups.items()):
+        group = summarize_group(json.loads(key), rows, plan["variants"], plan["pairing"], reference)
+        if plan["pairing"] == "paired":
+            for candidate, contrast in group["comparisons"].items():
+                contrast["order_sensitivity"] = _order_sensitivity(contrast, rows, candidate, reference, issued)
+        summaries.append(group)
     return {
         "plan_id": snapshot["plan_id"], **snapshot_status(snapshot),
         "snapshot": str(path), "plan_sha256": snapshot["plan_sha256"], "variants": plan["variants"],
@@ -89,8 +153,8 @@ def _plan_report(snapshot, path, reference):
         "extension_drifts": extract_extension_drifts(snapshot),
         "coverage": coverage, "variant_coverage": variant_coverage, "attempts": snapshot["attempts"],
         "observations": observations, "checks": snapshot["checks"],
-        "groups": [summarize_group(json.loads(key), rows, plan["variants"], plan["pairing"], reference)
-                   for key, rows in sorted(groups.items())],
+        "experiment_kind": experiment_kind(plan), "order_seed": plan.get("order_seed"),
+        "performance_thresholds": plan.get("performance_thresholds", {}), "groups": summaries,
     }
 
 

@@ -11,8 +11,8 @@ import json
 from pathlib import Path
 
 from ..export.reader import latest_snapshots
-from ..files import encoded
-from .analysis import ANALYSIS_RULES_VERSION, extract_extension_drifts, resolve_references
+from ..files import digest, encoded
+from .analysis import ANALYSIS_RULES_VERSION, experiment_kind, extract_extension_drifts, resolve_references
 from .coverage import first_attempt_coverage, snapshot_status
 from .estimators import summarize_group
 from .numeric import difference, relative_change
@@ -76,6 +76,28 @@ def _slot_instance_id(slot):
     return slot.get("instance_id") or slot.get("case_id")
 
 
+def _execution_scope(plan, slot):
+    """冻结可比的执行条件。版本对照锁定参考产物，候选版本留在各趋势点上。"""
+    scope = {
+        "target_id": slot.get("target_id"),
+        "executor_sha256": slot.get("executor_sha256"),
+        "adapter_protocol": slot.get("adapter_protocol", plan.get("adapter_protocol")),
+        "stage_timeouts": slot.get("stage_timeouts", {}),
+        "extensions_sha256": digest(encoded(plan.get("extensions", []))),
+        "scenario_sha256": plan.get("scenario_sha256"),
+        "experiment_kind": experiment_kind(plan),
+        "pairing": plan.get("pairing"),
+    }
+    if scope["experiment_kind"] != "generic":
+        reference = plan["variants"].get("reference", {}).get("artifact", {})
+        scope["reference_sha256"] = reference.get("sha256")
+        scope["reference_commits"] = reference.get("commits", {})
+        if not scope["executor_sha256"] or not scope["reference_sha256"] or scope["experiment_kind"] == "unknown":
+            # 历史 QEMU 快照只能在各自的计划中展示，不能把两次身份未知当作身份相同。
+            scope["unverified_plan_id"] = plan.get("plan_id")
+    return scope
+
+
 def _planned_key(plan, slot, metric_id, definition):
     """从计划格还原可在测量前确定的分组字段，缺测格与采样格使用同一份定义。"""
     definition = definition if isinstance(definition, dict) else {}
@@ -87,6 +109,7 @@ def _planned_key(plan, slot, metric_id, definition):
     unit_kind = UNIT_ALIASES.get(raw_unit)
     return {
         "scenario": plan.get("scenario"),
+        "execution": _execution_scope(plan, slot),
         "variant_conditions": {name: variant["variant_conditions"]
                                for name, variant in plan["variants"].items() if variant.get("variant_conditions")},
         "analysis_set": plan.get("analysis_set", "primary"),
@@ -139,6 +162,7 @@ class _SlotMetric:
     plan: _Plan
     slot: dict
     observations: list
+    execution: bytes
 
     @property
     def identity(self):
@@ -173,11 +197,18 @@ def _index_plans(ordered):
         for signature, row in classify_observations(snap):
             if "outside_authorized_first_attempts" not in row["exclusions"]:
                 observed[row["slot_id"], row["metric_id"]].append((signature, row))
+        protocols = {op["slot_id"]: op["adapter_protocol"] for op in snap.get("operations", [])
+                     if op.get("issued") and op.get("adapter_protocol")}
         for slot in snap["slots"]:
             for metric_id, definition in slot.get("metrics", {}).items():
                 key = _planned_key(plan.definition, slot, metric_id, definition)
                 rows = observed[slot["slot_id"], metric_id]
-                by_key[encoded(key)].append(_SlotMetric(plan, slot, rows))
+                execution = key.pop("execution")
+                if slot["slot_id"] in protocols:
+                    execution["issued_protocol"] = protocols[slot["slot_id"]]
+                if plan.drifts and execution["experiment_kind"] != "generic":
+                    execution["unverified_plan_id"] = pid
+                by_key[encoded(key)].append(_SlotMetric(plan, slot, rows, encoded(execution)))
     return summaries, drifts, by_key
 
 
@@ -249,6 +280,8 @@ def _point(plan, variant, signature, samples):
         "plan_id": plan.plan_id,
         "observed_at": plan.observed_at,
         "timestamp_missing": plan.timestamp is None,
+        "order_seed": plan.definition.get("order_seed"),
+        "unverified_execution": "unverified_plan_id" in signature,
         "snapshot": str(plan.path),
         "variant_id": variant,
         "artifact_sha256": artifact.get("sha256"),
@@ -274,7 +307,8 @@ def _point(plan, variant, signature, samples):
 
 def _value(point):
     """正式差值只能使用最终修订中的点估计。"""
-    if point and point["finalized"] and point["median"] and point["median"]["kind"] == "point":
+    if (point and point["finalized"] and not point["unverified_execution"]
+            and point["median"] and point["median"]["kind"] == "point"):
         return point["median"]["value"]
     return None
 
@@ -321,12 +355,17 @@ def _aligned_series(definition, records, references):
     plans = {item.identity: item.plan for item in records}
     schedule = sorted(plans.items(), key=lambda entry: (entry[1].order, entry[0][1]))
     ties = Counter((variant, plan.timestamp) for (_, variant), plan in schedule)
-    groups = _group_by_conditions(records)
-    for key, samples in sorted(groups.items()):
-        instances = sorted({_slot_instance_id(slot) for sample in samples.values() for slot in sample.slots.values()})
-        instance = next((name for name in instances if name != definition["case_id"]), instances[0])
-        signature = {**definition, **json.loads(key), "instance_id": instance, "instance_ids": instances}
-        yield _series(signature, samples, schedule, ties, references)
+    # 先保留完整顺序。机器或执行器从 A 换到 B 再换回 A 时，两个 A 不是相邻测量。
+    scopes = defaultdict(list)
+    for item in records:
+        scopes[item.execution].append(item)
+    for execution, subset in sorted(scopes.items()):
+        for key, samples in sorted(_group_by_conditions(subset).items()):
+            instances = sorted({_slot_instance_id(slot) for s in samples.values() for slot in s.slots.values()})
+            instance = next((name for name in instances if name != definition["case_id"]), instances[0])
+            signature = {**definition, **json.loads(execution), **json.loads(key),
+                         "instance_id": instance, "instance_ids": instances}
+            yield _series(signature, samples, schedule, ties, references)
 
 
 def trend(directories: list[Path], reference: str | None = None) -> dict:
@@ -456,6 +495,8 @@ def format_trend_markdown(report_data: dict) -> str:
         lines.append("")
         return "\n".join(lines).rstrip() + "\n"
     lines.append("")
+    if len({entry["signature"].get("target_id") for entry in series}) > 1:
+        lines.extend(["不同目标已拆为独立序列，目标切换会中断相邻比较。", ""])
     for entry in series:
         sig = entry["signature"]
         unit = sig.get("unit") or ""
@@ -466,6 +507,12 @@ def format_trend_markdown(report_data: dict) -> str:
             f"({unit}, direction={direction}, unit={indep})"
         )
         lines.append("")
+        if sig.get("experiment_kind", "generic") != "generic":
+            executor = (sig.get("executor_sha256") or "-")[:12]
+            anchor = (sig.get("reference_sha256") or "-")[:12]
+            lines.extend([f"实验类型为 `{sig['experiment_kind']}`，参考产物为 `{anchor}`，执行器为 `{executor}`。", ""])
+        if "unverified_plan_id" in sig:
+            lines.extend(["执行身份未核实或存在扩展漂移，仅展示描述统计。", ""])
         if sig.get("no_metrics"):
             lines.extend(["本组缺少可归属的测量条件。", ""])
         elif sig.get("actual_conditions"):

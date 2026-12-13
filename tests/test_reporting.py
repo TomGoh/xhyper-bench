@@ -1139,14 +1139,17 @@ class ReportingTest(unittest.TestCase):
             events=[{"plan_id": "p3", "event_seq": 1, "kind": "receipt", "observed_at": "2026-12-03T00:00:00Z"}],
         )
         tr_all = trend([p1, p2, p3], reference="p1/main")
-        self.assertEqual(len(tr_all["series"]), 1)
-        pts = tr_all["series"][0]["points"]
-        self.assertEqual([p["plan_id"] for p in pts], ["p1", "p2", "p3"])
-        self.assertIsNone(pts[1]["median"])
-        self.assertTrue(pts[1]["failed_before_metrics"])
-        self.assertEqual((pts[1]["first_attempt_completed"], pts[1]["first_attempt_denominator"]), (0, 1))
-        self.assertIsNone(pts[2]["delta_vs_previous"])
-        self.assertEqual(pts[2]["delta_vs_reference"], 5.0)
+        by_target = {s["signature"]["target_id"]: s["points"] for s in tr_all["series"]}
+        self.assertEqual(len(tr_all["series"]), 2)
+        pts = by_target["board-1"]
+        self.assertEqual([p["plan_id"] for p in pts], ["p1", "p3"])
+        failure, = by_target["board-2"]
+        self.assertEqual(failure["plan_id"], "p2")
+        self.assertIsNone(failure["median"])
+        self.assertTrue(failure["failed_before_metrics"])
+        self.assertEqual((failure["first_attempt_completed"], failure["first_attempt_denominator"]), (0, 1))
+        self.assertIsNone(pts[1]["delta_vs_previous"])
+        self.assertEqual(pts[1]["delta_vs_reference"], 5.0)
         md = format_trend_markdown(tr_all)
         self.assertIn("0/1 (no_metrics)", md)
         self.assertIn("目标切换", md)
