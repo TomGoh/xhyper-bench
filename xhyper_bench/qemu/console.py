@@ -109,9 +109,10 @@ class Console:
             raise ProtocolError("invalid_command")
         nonce = secrets.token_hex(16)
         # Short, printable lines work with the limited line editor of the minimal initrd.
+        expected = hashlib.sha256(command.encode("ascii")).hexdigest()
         self._send(b"xbcmd=''\n", deadline)
-        for i in range(0, len(command), 300):
-            chunk = shlex.quote(command[i:i + 300])
+        for i in range(0, len(command), 90):
+            chunk = shlex.quote(command[i:i + 90])
             self._send(f'xbcommand_part={chunk}; xbcmd="$xbcmd$xbcommand_part"\n'.encode("ascii"), deadline)
         # Buffer output on the Host before transmission. Unsolicited kernel
         # messages during the run cannot masquerade as lines from the tool.
@@ -119,16 +120,19 @@ class Console:
         auxiliary = "9>&1 " if command.startswith("/sbin/bench-guest-control ") else ""
         script = (
             f"mkdir -p /tmp; xbout=/tmp/xhb-{nonce}; "
+            'xbhash=$(printf %s "$xbcmd" | sha256sum); xbhash=${xbhash%% *}; '
+            f'if [ "$xbhash" = {expected} ]; then '
             f'LC_ALL=C /bin/sh -c "$xbcmd" {auxiliary}>"$xbout" 2>&1; xbrc=$?; '
+            'else : >"$xbout"; xbrc=125; fi\n'
             'xbsum=$(sha256sum "$xbout"); '
             f"printf '\\nXHB BEGIN %s\\n' {nonce}; "
             'cat "$xbout"; rm -f "$xbout"; '
-            f"printf '\\nXHB END %s %d %s\\n' {nonce} \"$xbrc\" \"${{xbsum%% *}}\"\n"
+            f"printf '\\nXHB END %s %d %s %s\\n' {nonce} \"$xbrc\" \"${{xbsum%% *}}\" \"$xbhash\"\n"
         )
-        self.event("command_submit", nonce=nonce)
+        self.event("command_submit", nonce=nonce, command_sha256=expected)
         self._send(script.encode("ascii"), deadline)
         begin = f"XHB BEGIN {nonce}".encode("ascii")
-        end = re.compile(rb"XHB END " + nonce.encode("ascii") + rb" ([0-9]{1,3}) ([0-9a-f]{64})")
+        end = re.compile(rb"XHB END " + nonce.encode("ascii") + rb" ([0-9]{1,3}) ([0-9a-f]{64}) ([0-9a-f]{64})")
         while self._line(deadline) != begin:
             pass
         self.event("output_begin", nonce=nonce)
@@ -137,7 +141,9 @@ class Console:
             line = self._line(deadline)
             if match := end.fullmatch(line):
                 code = int(match[1])
-                self.event("command_end", nonce=nonce, status=code)
+                self.event("command_end", nonce=nonce, status=code, command_sha256=match[3].decode())
+                if match[3] != expected.encode():
+                    raise ProtocolError("command_digest_mismatch")
                 if hashlib.sha256(body[:-1]).hexdigest().encode() != match[2]:
                     raise ProtocolError("output_digest_mismatch")
                 return body[:-1].decode("utf-8"), code

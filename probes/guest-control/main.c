@@ -216,6 +216,47 @@ static void stop(struct instance *vm)
     fclose(vm->out);
 }
 
+struct overlap {
+    struct instance vm;
+    const char *mode, *mem;
+    unsigned int touch, cycles;
+    pid_t child;
+    unsigned long long before, after, first_ns, last_ns;
+};
+
+// Probe the same, unreaped child without consuming its status. The main
+// thread reaps promptly, even while the observer is blocked in Guest boot.
+static bool running(pid_t pid)
+{
+    siginfo_t info = {0};
+    if (waitid(P_PID, pid, &info, WNOHANG | WEXITED | WNOWAIT) < 0) {
+        require(errno == ECHILD, "inspect workload");
+        return false;
+    }
+    return info.si_pid == 0;
+}
+
+static void *observe(void *arg)
+{
+    struct overlap *o = arg;
+    if (!strcmp(o->mode, "cycle")) {
+        while (running(o->child)) {
+            stop(&o->vm);
+            o->vm = start(o->mode, o->mem, o->touch);
+            if (running(o->child))
+                o->cycles++;
+        }
+    } else {
+        o->first_ns = now_ns();
+        o->before = sample(&o->vm);
+        usleep(100000);
+        o->after = sample(&o->vm);
+        o->last_ns = now_ns();
+        require(running(o->child), "workload ended during Guest sampling");
+    }
+    return NULL;
+}
+
 static void benchmark(const char *mode, const char *mem, unsigned int touch, char **cmd)
 {
     struct instance vm = start(mode, mem, touch);
@@ -226,8 +267,8 @@ static void benchmark(const char *mode, const char *mem, unsigned int touch, cha
     }
     FILE *output = tmpfile();
     require(output != NULL, "temporary result");
-    unsigned long long before = sample(&vm);
-    unsigned long long begin = now_ns();
+    int launched[2];
+    require(pipe2(launched, O_CLOEXEC) == 0, "exec gate");
     pid_t child = fork();
     require(child >= 0, "fork workload");
     if (!child) {
@@ -236,30 +277,27 @@ static void benchmark(const char *mode, const char *mem, unsigned int touch, cha
         execvp(*cmd, cmd);
         _exit(127);
     }
+
+    close(launched[1]);
+    char unused;
+    require(read(launched[0], &unused, 1) == 0, "workload exec");
+    close(launched[0]);
+    unsigned long long begin = now_ns();
+    struct overlap o = {.vm = vm, .mode = mode, .mem = mem, .touch = touch, .child = child};
+    pthread_t observer;
+    require(pthread_create(&observer, NULL, observe, &o) == 0, "observer thread");
     int status;
-    unsigned int cycles = 0;
-    if (cycling) {
-        for (;;) {
-            stop(&vm);
-            vm = start(mode, mem, touch);
-            pid_t done = waitpid(child, &status, WNOHANG);
-            require(done >= 0, "poll workload");
-            if (done)
-                break;
-            cycles++;
-        }
-        require(cycles > 0, "workload too short for cycles");
-    } else {
-        require(waitpid(child, &status, 0) == child, "wait workload");
-    }
+    require(waitpid(child, &status, 0) == child, "wait workload");
     unsigned long long finish = now_ns();
-    unsigned long long after = sample(&vm);
-    stop(&vm);
-    printf("XHB_LOAD %s %llu %llu %llu %llu %u %u\n", mode, begin, finish,
-           before, after, cycles, touch * MIB);
+    require(pthread_join(observer, NULL) == 0, "join observer");
+    stop(&o.vm);
+    printf("XHB_LOAD %s %llu %llu %llu %llu %u %u %llu %llu\n", mode, begin, finish,
+           o.before, o.after, o.cycles, touch * MIB, o.first_ns, o.last_ns);
     require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "workload exit");
+    if (cycling)
+        require(o.cycles > 0, "workload too short for cycles");
     if (!strcmp(mode, "cpu") || !strcmp(mode, "memory"))
-        require(before > 0 && after > before, "no Guest progress");
+        require(o.before > 0 && o.after > o.before && o.after - o.before >= 2, "no Guest progress");
     puts("XHB_WORKLOAD_OUTPUT");
     rewind(output);
     char buf[4096];

@@ -10,7 +10,7 @@ from xhyper_bench.qemu.lifecycle import _load_result, _validate_vms
 
 
 _FAKE_CROSVM = """#!/usr/bin/env python3
-import os, sys, uuid
+import os, sys, time, uuid
 assert sys.argv[1:3] == ["run", "--hypervisor=xhyper"]
 print("XHYPER_D42_SHELL_READY", flush=True)
 cmd, path, action, mode, touch, token = input().split()
@@ -18,11 +18,12 @@ assert (cmd, path, action) == ("exec", "/sbin/bench-guest-control", "guest")
 print("XBG", token, "READY", uuid.uuid4())
 print("XBG", token, "LOADED", mode, int(touch) << 20, flush=True)
 n = 0
+start = time.monotonic_ns()
 for command in sys.stdin:
     if command.strip() == "poweroff":
         sys.exit(int(os.getenv("FAIL_STATUS", "0")))
     if mode in ("cpu", "memory") and not os.getenv("NO_PROGRESS"):
-        n += 1
+        n = n + 1 if os.getenv("ONLY_SAMPLE") else 1 + (time.monotonic_ns() - start) // 1000000
     print("XBG", token, "SAMPLE", n, flush=True)
 sys.exit(1)
 """
@@ -57,11 +58,13 @@ class ControlTests(unittest.TestCase):
     def test_guest_interference(self):
         for mode in ("idle", "memory", "cpu"):
             with self.subTest(mode=mode):
-                result = self.invoke(mode, "printf", "host result\n")
+                result = self.invoke(mode, "sh", "-c", "sleep .4 && echo host result")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 _, output = _load_result(result.stdout, mode, "host")
                 self.assertEqual(output, "host result\n")
-        self.assertNotEqual(self.invoke("cpu", "true", NO_PROGRESS="1").returncode, 0)
+        self.assertNotEqual(self.invoke("cpu", "sleep", ".4", NO_PROGRESS="1").returncode, 0)
+        self.assertNotEqual(self.invoke("cpu", "sleep", ".4", ONLY_SAMPLE="1").returncode, 0)
+        self.assertNotEqual(self.invoke("cpu", "true").returncode, 0)
         self.assertNotEqual(self.invoke("cpu", "false").returncode, 0)
 
     def test_cycle_must_span_the_workload(self):

@@ -55,25 +55,30 @@ def _validate_vms(lines, host_id):
 
 
 def _load_result(data, mode, host_id):
-    """验证负载覆盖了完整 Host 命令，保留计时外的 Guest 干扰证明。"""
+    """只认 Host 子进程实际窗口内的两次活性确认或完整启停。"""
     prefix, separator, output = data.partition("XHB_WORKLOAD_OUTPUT\n")
     lines = prefix.splitlines()
     if not separator or len(lines) < 2:
         raise ProtocolError("missing_load_proof")
     tag, reported, *fields = lines.pop().split()
-    begin, finish, before, after, cycles, touched = map(int, fields)
+    begin, finish, before, after, cycles, touched, first, last = map(int, fields)
     records = _validate_vms(lines, host_id)
     if (tag != "XHB_LOAD" or reported != mode or not begin < finish
             or touched != (64 << 20 if mode == "memory" else 0)
-            or (mode in ("cpu", "memory") and not 0 < before < after)):
+            or (mode in ("cpu", "memory") and (before <= 0 or after - before < 2))):
         raise ProtocolError("invalid_load_proof")
     if mode == "cycle":
-        # Warm-up VM, first ready VM, full cycles and a final VM after command exit.
-        if (cycles < 1 or len(records) != cycles + 3
-                or not records[1][1][1] <= begin <= records[1][1][2]
-                or not records[-1][1][1] <= finish <= records[-1][1][2]):
+        # First VM is warm-up. A final transition may straddle workload exit.
+        active = records[1:]
+        complete = sum(begin <= left[1][2] < right[1][1] <= finish
+                       for left, right in zip(active, active[1:]))
+        if (not active or records[0][1][3] > begin or active[0][1][1] > begin
+                or active[0][1][2] < begin or active[-1][1][2] < finish
+                or first or last or cycles < 1 or cycles != complete):
             raise ProtocolError("invalid_cycle_proof")
-    elif (cycles or len(records) != 1 or begin < records[0][1][1] or finish > records[0][1][2]):
+        return active[0][0], output
+    if (cycles or len(records) != 1 or not records[0][1][1] <= begin <= first < last <= finish <= records[0][1][2]
+            or last - first < 100_000_000 or (mode == "idle" and (before or after))):
         raise ProtocolError("incomplete_load_window")
     return records[0][0], output
 

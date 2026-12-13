@@ -11,7 +11,7 @@ from xhyper_bench.qemu.console import ProtocolError
 from xhyper_bench.qemu.lifecycle import _load_result, exercise
 from xhyper_bench.qemu.worker import run
 
-_BOOT = "cdda634c-bc40-46c1-93d9-57e7fa26cd37"
+_BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 _GUEST = "70844240-c280-4148-be26-ea010a750198"
 _GUEST2 = "cb01f5ea-e5e9-45ec-a44b-4f2008f2dba4"
 _SERIAL = r"""
@@ -28,7 +28,6 @@ emit(command)
 if mode == "echo":
     sys.exit(0)
 response = subprocess.check_output(["/bin/sh", "-c", command], text=True)
-response = response.replace(open("/proc/sys/kernel/random/boot_id").read().strip(), "cdda634c-bc40-46c1-93d9-57e7fa26cd37")
 if mode == "wrong":
     emit(response.replace("XHB ", "XHB 1"))
     sys.exit(0)
@@ -39,8 +38,11 @@ for line in sys.stdin:
     buffer += line
     if "XHB BEGIN" not in line:
         continue
-    buffer = buffer.replace("command -v pidof", "true").replace("pidof crosvm", ":")
-    buffer = buffer.replace("cat /proc/sys/kernel/random/boot_id", "echo cdda634c-bc40-46c1-93d9-57e7fa26cd37")
+    if mode == "drop":
+        buffer = buffer.replace("bad-chunk", "bad-chun")
+    if mode == "replay":
+        buffer = buffer.replace('"$xbhash"\n', '"%s"\n' % ("a" * 64))
+    buffer = buffer.replace('LC_ALL=C /bin/sh -c "$xbcmd"', 'LC_ALL=C /bin/sh -c "pidof() { return 1; }; $xbcmd"')
     response = subprocess.check_output(["/bin/sh", "-c", buffer], text=True)
     if mode == "timeout":
         import time
@@ -94,6 +96,17 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(result["values"], {})
                 self.assertEqual(result["cleanup_state"], "verified")
                 self.assertEqual(result["reason_code"], "timeout" if mode == "timeout" else "console_closed")
+
+    def test_reassembled_command_and_response_must_match(self):
+        marker = self.root / "called"
+        self.request["slot"]["case_id"] = "host.cpu.fixed"
+        self.request["command"] = f'echo bad-chunk > {marker}'
+        for mode in ("drop", "replay"):
+            self.request["argv"][-1] = mode
+            result = run(self.request, self.root / mode)
+            self.assertFalse(result["completed"])
+            self.assertEqual(result["reason_code"], "command_digest_mismatch")
+            self.assertFalse(marker.exists())
 
     def test_corrupt_response_is_rejected(self):
         self.request["argv"][-1] = "corrupt"
@@ -156,9 +169,21 @@ class GuestTests(unittest.TestCase):
                                                      "host.vm.turnaround_ns": 46})
 
     def test_interference_requires_verified_progress(self):
-        data = (f"XHB_VM 1 {_GUEST} 1 30 90 100 0\nXHB_LOAD memory 40 86 11 12 0 67108864\n"
+        data = (f"XHB_VM 1 {_GUEST} 1 30 300000000 400000000 0\n"
+                "XHB_LOAD memory 40 200000000 11 210 0 67108864 50 130000000\n"
                 "XHB_WORKLOAD_OUTPUT\n1234")
         self.assertEqual(_load_result(data, "memory", _BOOT), (_GUEST, "1234"))
-        for change in ("40 86 11 11", "20 86 11 12", "40 99 11 12"):
+        for old, new in (("11 210", "11 11"), ("11 210", "11 12"), ("50 130000000", "10 130000000"),
+                         ("50 130000000", "50 210000000"), ("40 200000000", "40 500000000")):
             with self.assertRaises(ProtocolError):
-                _load_result(data.replace("40 86 11 12", change), "memory", _BOOT)
+                _load_result(data.replace(old, new), "memory", _BOOT)
+
+    def test_cycle_excludes_warmup_and_trailing_creation(self):
+        data = (f"XHB_VM 1 {_GUEST} 1 10 15 19 0\n"
+                f"XHB_VM 2 {_GUEST2} 20 25 32 38 0\n"
+                "XHB_VM 3 11111111-1111-4111-8111-111111111111 42 45 47 51 0\n"
+                "XHB_VM 4 22222222-2222-4222-8222-222222222222 55 80 90 100 0\n"
+                "XHB_LOAD cycle 30 50 0 0 1 0 0 0\nXHB_WORKLOAD_OUTPUT\n1234")
+        self.assertEqual(_load_result(data, "cycle", _BOOT), (_GUEST2, "1234"))
+        with self.assertRaises(ProtocolError):
+            _load_result(data.replace("0 0 1 0 0 0", "0 0 2 0 0 0"), "cycle", _BOOT)
