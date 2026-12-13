@@ -17,7 +17,16 @@ from .launch import PROGRAM, relocate
 def code_identity():
     """核对实际执行器与工作负载封装。绝对安装路径不参与比较。"""
     root = Path(__file__).resolve().parents[1]
-    return digest(encoded({str(p.relative_to(root)): sha256(p) for p in sorted(root.rglob("*.py"))}))
+    files = [*root.rglob("*.py"), root / "plan-v1.schema.json"]
+    return digest(encoded({str(p.relative_to(root)): sha256(p) for p in files}))
+
+
+# 修改工作树不能让已导入旧模块的进程自称在执行一份新计划。
+LOADED_SHA256 = code_identity()
+
+
+def executor_matches(slot):
+    return slot.get("executor_sha256") == LOADED_SHA256 == code_identity()
 
 
 def claim_for(config):
@@ -62,13 +71,14 @@ def _run_monitored(request, directory, claim):
                 observed = environment.assess(before, current)
                 issues.update(observed["issues"])
                 unknown.update(observed["unknown"])
-                samples.append(dict(at=current["start_ns"], fingerprint=observed["fingerprint"],
-                                    pressure=current["pressure_us"], available=current["memory"]["available_bytes"]))
                 if isolation.other_emulators(claim, pid):
                     issues.add("other_emulator")
                 for t in (Path("/proc") / str(pid) / "task").iterdir():
                     if os.sched_getaffinity(int(t.name)) != set(cpus):
                         issues.add("affinity_drift")
+                samples.append(dict(at=current["start_ns"], fingerprint=observed["fingerprint"],
+                                    frequency_khz=current["frequency_khz"], temperature_mc=current["temperature_mc"],
+                                    pressure=current["pressure_us"], available=current["memory"]["available_bytes"]))
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except (ValueError, KeyError, OSError):
@@ -84,6 +94,11 @@ def _run_monitored(request, directory, claim):
         monitor.join()
     after = environment.snapshot(cpus)
     assessment = environment.assess(before, after)
+    times = [before["start_ns"], *(row["at"] for row in samples), after["end_ns"]]
+    assessment["max_sample_gap_ns"] = max(end - start for start, end in zip(times, times[1:]))
+    # A monitor can miss a process or a whole sampling interval during heavy contention.
+    if assessment["max_sample_gap_ns"] > 3_000_000_000:
+        unknown.add("sampling_gap")
     try:
         if claim_for(request) != claim:
             issues.add("changed.partition")
@@ -103,12 +118,12 @@ def execute(request, directory):
     machine = machine_id(request)
     if machine != request["worker_id"] or machine != request["slot"]["target_id"]:
         raise ValueError("worker mismatch")
-    if request["code_sha256"] != code_identity():
+    if request["code_sha256"] != LOADED_SHA256 or not executor_matches(request["slot"]):
         raise ValueError("worker code mismatch")
     root, binary = Path(request["bundle"]), Path(request["executable"])
     if not root.is_absolute() or not binary.is_absolute():
         raise ValueError("expected absolute bundle and emulator paths")
-    actual, argv = bundle_identity(root, binary)
+    actual, argv, release = bundle_identity(root, binary)
     expected = request["slot"]["artifact"]
     if actual != {k: expected.get(k) for k in ("sha256", "components", "commits")}:
         raise ValueError("worker artifact mismatch")
@@ -128,7 +143,7 @@ def execute(request, directory):
     try:
         # Preserve parameter order without publishing workstation-specific paths.
         launch = dict(normalized=argv, components=actual["components"], claim=claim,
-                      placement=request["placement"],
+                      placement=request["placement"], kernel_release=release,
                       code_sha256=request["code_sha256"], worker_id=machine, **dispatch)
         publish(directory / "launch.json", encoded(launch))
         # A replacement of the build path cannot change the bytes booted by this attempt.
@@ -140,9 +155,11 @@ def execute(request, directory):
             dest.chmod(0o400)
             if sha256(dest) != actual["components"][key]:
                 raise ValueError("input changed during staging")
-        payload = dict(request, argv=relocate(argv, private, launcher),
+        payload = dict(request, kernel_release=release, argv=relocate(argv, private, launcher),
                        actual_artifact_sha256=actual["sha256"], actual_artifact_components=actual["components"])
         result = _run_monitored(payload, directory, claim)
+        if not executor_matches(request["slot"]):
+            raise ValueError("worker code changed during run")
         if sha256(binary) != actual["components"]["qemu"]:
             raise ValueError("emulator changed during run")
     finally:

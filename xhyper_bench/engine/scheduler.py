@@ -79,6 +79,9 @@ class _Schedule:
 
     def capacity(self, slot, adapter):
         """首次只读排队发生在领取资源前，避免让无容量的计划阻塞其他计划。"""
+        if slot.get("executor_sha256") != getattr(adapter, "executor_sha256", None):
+            self.wait(slot["slot_id"], "executor_mismatch")
+            return False
         if self.active:
             return True
         wait = getattr(adapter, "wait_for_capacity", None)

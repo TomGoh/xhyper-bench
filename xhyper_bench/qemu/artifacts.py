@@ -10,6 +10,7 @@ import shutil
 from .. import isolation
 from ..files import digest, encoded, publish, read_json
 from ..planning.inventory import resolve_artifact
+from .images import initrd_identity, kernel_identity
 from .launch import PROGRAM, launch_identity, normalize
 
 
@@ -43,7 +44,7 @@ def bundle_identity(bundle, executable):
     if lock["profile"] != "qemu" or image != lock["xhyper_image_sha256"]:
         raise ValueError("packed image mismatch")
     argv = normalize((bundle / "qemu.argv0").read_bytes())
-    components = {"image": image, "host_initrd": sha256(bundle / "host-initrd.img"),
+    components = {"image": image,
                   "launch": launch_identity(argv), "qemu": sha256(executable)}
     with packed.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
         for name, filename, field in (("manager", "rootvm.gpkg", "rootvm_sha256"),
@@ -52,6 +53,22 @@ def bundle_identity(bundle, executable):
             if not payload or digest(payload) != lock[field] or data.find(payload) < 0:
                 raise ValueError(f"invalid embedded {name}")
             components[name] = digest(payload)
+            if name == "host_kernel":
+                release, components["host_config"] = kernel_identity(payload, lock["host_commit"])
+    config = bundle / "host.config"
+    if config.exists() and sha256(config) != components["host_config"]:
+        raise ValueError("external kernel config differs from Image")
+    receipt = bundle / "host-build-identity.json"
+    if receipt.exists() or "host_build_identity_sha256" in lock:
+        build = read_json(receipt)
+        if (("host_build_identity_sha256" in lock and sha256(receipt) != lock["host_build_identity_sha256"])
+                or build["head"] != lock["host_commit"] or build["source"]["head"] != build["head"]
+                or build["source"]["tree"] != build["tree"] or lock.get("host_source_tree", build["tree"]) != build["tree"]
+                or build["source"]["dirty"] is not False or build["rc"] != 0 or build["profile"] != "production"
+                or build["artifacts"]["arch/arm64/boot/Image"]["sha256"] != components["host_kernel"]
+                or build["artifacts"][".config"]["sha256"] != components["host_config"]):
+            raise ValueError("Klinux build provenance mismatch")
+    components.update(initrd_identity((bundle / "host-initrd.img").read_bytes(), components["host_kernel"]))
     commits = {"xhyper": lock["hyp_commit"], "host": lock["host_commit"]}
     if (bundle / "manager-result.json").exists():
         manager = read_json(bundle / "manager-result.json")
@@ -60,7 +77,7 @@ def bundle_identity(bundle, executable):
         commits.update(manager=manager["manager_commit"], abi=manager["abi_commit"])
     identity = dict(sha256=digest(encoded(components)), components=components, commits=commits)
     resolve_artifact("bundle", identity)
-    return identity, argv
+    return identity, argv, release
 
 
 def inventory(bundles, executable, *, cpus=None, mode="exclusive"):
@@ -74,7 +91,7 @@ def inventory(bundles, executable, *, cpus=None, mode="exclusive"):
     artifacts = {}
     for name, source in bundles.items():
         root = Path(source).resolve(strict=True)
-        info, _ = bundle_identity(root, binary)
+        info, _, _ = bundle_identity(root, binary)
         artifacts[name] = dict(info, directory=str(root))
     return {"targets": {"worker": target}, "artifact_sets": artifacts,
             "qemu": config}

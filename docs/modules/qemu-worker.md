@@ -35,6 +35,8 @@ aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -static -pthread \
     probes/guest-control/main.c -o bench-guest-control
 ```
 
+Primary 和 Secondary 共用带内建 XHyper 驱动的 Klinux Image。crosvm 为 Guest 提供四个 8250 串口和 `console=ttyS0`。由于目标 Klinux 的 `CONFIG_SERIAL_8250_RUNTIME_UARTS=0`，控制程序在 Guest 命令行显式给出 `8250.nr_uarts=4`，保留 `quiet initcall_blacklist=arm_dmi_init`。Primary 仍使用 QEMU 的 `ttyAMA0`。普通运行不加入早期串口日志。
+
 有 Guest 的用例要求 Primary 提供 `/sbin/crosvm`、`/guest/Image`、`/guest/initrd-shell.img` 和 `/dev/xhyper` 驱动。Guest 的 init 在挂载 proc、sysfs 并打开控制台后发出完整的 `XHYPER_D42_SHELL_READY` 行，随后进入 shell。Guest 只需原有 Linux 接口。工作机先核对 Primary 不存在其他 crosvm，并在用例结束后再次核实同一 Host Boot ID 和 VMM 已退出。
 
 | 口径 | 计时端点 |
@@ -87,14 +89,15 @@ make -C probes/linux CC=aarch64-linux-gnu-gcc XHYPER_UAPI="$HOST_UAPI"
 CC=aarch64-linux-gnu-gcc tools/benchmarks/build.sh "$OUT/tools"
 aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -static -pthread \
     probes/guest-control/main.c -o "$OUT/bench-guest-control"
-tools/benchmarks/prepare-initrd.sh --base "$BASE_INITRD" \
+tools/benchmarks/prepare-initrd.sh --base "$BASE_INITRD" --kernel "$BUNDLE/Image" \
     --probe probes/linux/xhb-probe --tools "$OUT/tools" \
     --guest-control "$OUT/bench-guest-control" --out "$OUT/host-initrd.img"
 ```
 
+- `--kernel` 必填，指向打入 Primary 的 Klinux Image。若原始归档有 `guest/Image`，打包器用这份内核替换该记录，禁止链接或重复成员。只有纯 Host 归档可以省略 Guest 文件。
 - `--probe` 安装为 `/usr/bin/xhb-probe`，详见[微基准说明](linux-probes.md)。
 - `--tools` 可省略。传入[构建脚本](../../tools/benchmarks/build.sh)的输出根目录时，工具核验并安装 `opt/xhyper-bench/SHA256SUMS` 列出的程序。保存构建脚本的源文件锁和编译器记录以供复验。
-- `--guest-control` 可省略。提供时，原始归档须自带静态 crosvm、`guest/Image` 和 `guest/initrd-shell.img`。打包工具同时更新两层 initrd，检查新增程序和 crosvm 均为静态 AArch64 小端 ELF 可执行文件。只运行普通 Host-only 用例且不使用 Dhrystone 时可以省略。Dhrystone 至少要求 Primary 端安装控制程序。
+- `--guest-control` 可省略。提供时，原始归档须自带静态 crosvm、`guest/Image` 和 `guest/initrd-shell.img`。打包工具同时更新两层 initrd，检查新增程序和 crosvm 均为静态 AArch64 小端 ELF 可执行文件。只运行普通 Host-only 用例且不使用 Dhrystone 时可以省略。Dhrystone 的统一计时窗口也需要控制程序。
 
 同一组有无 Guest 对照应使用同一份完整的测试 initrd，只有启动条件变化。将输出及其 SHA-256 纳入对应构建清单。更新任意工具后重新生成清单并展开计划。
 

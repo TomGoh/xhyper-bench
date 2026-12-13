@@ -2,7 +2,7 @@
 from copy import deepcopy
 from pathlib import Path
 
-from ..files import digest
+from ..files import digest, encoded
 from ..planning.validation import PlanError
 from ..workloads import probes, tools
 from .profiles import HOST, INTERFERENCE, VM, MATCH
@@ -75,14 +75,27 @@ def command(slot):
 
 def validate_plan(plan):
     """在规划阶段拒绝同时变更 Host 输入和干扰负载的对照。"""
+    from .experiment import validate_design
     slots = plan["slots"]
     if any(plan["condition_policy"].get(k) != "must_match" for k in MATCH):
         raise PlanError("missing QEMU controls")
     controls = set()
     for slot in slots:
         components = slot["artifact"].get("components", {})
-        if set(components) != {"image", "host_kernel", "manager", "host_initrd", "launch", "qemu"}:
+        required = {"image", "host_kernel", "host_config", "manager", "host_initrd", "launch", "qemu"}
+        if plan["scenario"] != HOST:
+            required.update(("guest_kernel", "guest_initrd", "crosvm", "control"))
+        if slot["case_id"] == "host.cpu.integer":
+            required.add("control")
+        if PROVIDERS.get(slot["case_id"]) is probes:
+            required.add("probe")
+        if PROVIDERS.get(slot["case_id"]) is tools:
+            required.add("tool_manifest")
+        if (not required <= components.keys()
+                or components.get("guest_kernel", components.get("host_kernel")) != components.get("host_kernel")):
             raise PlanError("expected QEMU bundle component digests")
+        if digest(encoded(components)) != slot["artifact"]["sha256"]:
+            raise PlanError("invalid QEMU bundle digest")
         controls.add(tuple(sorted((k, v) for k, v in components.items() if k != "image")))
         params = slot["parameters"]
         if any(params.get(k, 0) not in (0, 1) for k in ("cpu", "peer_cpu")):
@@ -92,15 +105,4 @@ def validate_plan(plan):
         command(slot)
     if len(controls) != 1:
         raise PlanError("keep QEMU, Manager, Host kernel and initrd fixed")
-    if plan["scenario"] == INTERFERENCE:
-        groups = {}
-        for slot in slots:
-            groups.setdefault(slot["artifact"]["sha256"], set()).add(slot["variant_conditions"]["guest.mode"])
-        if (plan["pairing"] != "paired" or len(groups) > 2
-                or any(len(modes) != 2 or "absent" not in modes for modes in groups.values())
-                or len(set.union(*groups.values())) != 2):
-            raise PlanError("pair absent and one active Guest mode per image")
-        variants = set(plan["variants"])
-        for block in {s["block_id"] for s in slots}:
-            if {s["variant_id"] for s in slots if s["block_id"] == block} != variants:
-                raise PlanError("incomplete interference block")
+    validate_design(plan)

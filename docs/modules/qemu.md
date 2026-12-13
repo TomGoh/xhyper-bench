@@ -25,7 +25,10 @@ uv run --locked xhyper-bench --plugin builtin:qemu plan examples/qemu/host-only.
 | `host-initrd.img` | 测试环境，参见[打包步骤](qemu-worker.md)。所有对照变体用完全相同的字节。 |
 | `qemu.argv0` | `xkmake run` 的 `--qemu-argv0` 输出，NUL 分隔。只接收[已实现的无盘模板](../../xhyper_bench/qemu/launch.py)，程序和镜像路径在本机重定位。 |
 | `PACK-LOCK.json` | 可信构建端记录 `profile="qemu"`、`hyp_commit`、`host_commit`、`xhyper_image_sha256`、`rootvm_sha256`、`host_image_sha256`。提交均用完整散列。 |
+| `host-build-identity.json`、`host.config` | 锁中引用构建回执时必须一并提供。校验回执摘要、正常构建、源码提交和树、干净状态及内核和配置摘要。提供独立配置时还会逐字节核对嵌入的配置。 |
 | 可选 `manager-result.json` | 读取 `manager_commit`、`abi_commit` 和 `files["rootvm.gpkg"]` 并核对包摘要。 |
+
+内核基线要求 AArch64 Klinux，内建 `CONFIG_XHYPER=y`。构建时保留 IKCONFIG，`SOURCEVERSION` 使用与 `host_commit` 一致的完整提交号。构建系统可能保留较早的 release 后缀，不能从 `uname -r` 反推提交。生成 inventory 和工作机执行时都检查 Image 内部的 release、源码提交、配置和归档成员，启动后还要从 Primary 的 `/proc/misc` 读到唯一注册号。使用 Guest 时要求两个 Image 和两层控制程序分别逐字节一致。清单同时记录 Guest initrd、crosvm、探针和工具清单摘要，并复核清单中的程序内容。
 
 首版选用 Cortex-A76、GICv3、virt、2 个 vCPU、2 GiB RAM、无网卡、`-nographic`。保持 `xhyper.mode=host console=ttyAMA0 rdinit=/sbin/init random.trust_bootloader=on`。缺省加速器显式补成 `tcg,thread=multi`。禁止用任意 shell 字符串拼装 QEMU 选项。摘要可以检查内容一致性，源码归属仍依赖可信构建记录。
 
@@ -52,7 +55,9 @@ bench trend "$root/export" --format markdown > "$root/trend.md"
 uv run --locked python -m xhyper_bench.qemu.regression "$root/export"
 ```
 
-只有已跑完的计划才适合最后的判定。未取得资源时 Slot 会等待。中断后使用相同状态目录运行 `bench resume "$id" --inventory "$root/inventory.json"`，不要重新生成计划。每个修订使用独立导出目录。判定命令默认要求首试完成、清理确认、每项指标可采纳、每组至少一对且无失配。正式区间需要更多样本，可加 `--minimum-pairs 6`。命令只判定能否比较，没有内置性能退化阈值。
+只有已跑完的计划才适合最后的判定。未取得资源时 Slot 会等待。中断后使用相同状态目录运行 `bench resume "$id" --inventory "$root/inventory.json"`，不要重新生成计划。每个修订使用独立导出目录。判定命令默认要求首试完成、清理确认、每项指标可采纳、每组至少一对且无失配。正式区间需要更多样本，可加 `--minimum-pairs 6`。返回结果分开给出功能完成情况 `functional`、可比性 `quality` 和性能判定 `performance`。没有提前指定界限时，性能状态为 `not_evaluated`，通过仅说明功能和数据质量满足要求。生命周期的 `functional.lifecycle` 按计划格列出授权首试、首次就绪、首次正常退出、下一次就绪及第二次正常退出。缺少端点证明时不补算，失败格的端点仅用于定位。
+
+控制端和工作机应来自同一份固定安装或只读源码快照。内置扩展从 2.0 起将包内 Python 文件与计划模式的 SHA-256 冻结到 `slot.executor_sha256`。启动前和结束后再次检查，实际执行身份通过 `launch.json` 和 `worker.executor` 进入报告。换进程后若执行器不匹配，待启动的格停在 `executor_mismatch`。先使用原执行器恢复既有计划，换版实验另建计划。该约束独立于普通第三方插件的漂移记录。旧快照仍可离线读取。
 
 ## 隔离边界
 
@@ -66,14 +71,16 @@ uv run --locked python -m xhyper_bench.qemu.regression "$root/export"
 
 ## 生成重复实验
 
-使用 `python -m xhyper_bench.qemu.experiment` 生成作者输入，随后仍通过 `plan` 冻结。省略 `--guest` 时用两个镜像做提交对照。使用相同构建的两份别名可做 A/A。指定 `--guest` 时比较同一参考镜像有无该干扰；再加 `--cross` 可同时考察候选提交。默认 8 个区组，单因素采用 AB、BA 轮换，四组合按四行平衡顺序轮转。
+使用 `python -m xhyper_bench.qemu.experiment` 生成作者输入，随后仍通过 `plan` 冻结。省略 `--guest` 时用两个镜像做提交对照。使用相同构建的两份别名可做 A/A。指定 `--guest` 时比较同一参考镜像有无该干扰；再加 `--cross` 可同时考察候选提交。默认 8 个区组。每轮按种子打乱平衡序列的行次，双变体每两行各有一次 AB 和 BA，四组合每四行覆盖全部有向相邻关系。单区组用于冒烟。固定 `--seed` 可重放顺序。
 
 ```sh
 uv run --locked python -m xhyper_bench.qemu.experiment host.cpu.fixed \
-  --blocks 6 --out "$root/aa.json"
+  --blocks 6 --seed 42 --out "$root/aa.json"
 uv run --locked python -m xhyper_bench.qemu.experiment host.cpu.integer \
   --parameters '{"seconds":30}' --guest cpu --cross --out "$root/cross.json"
 ```
+
+有事先确定的实际容忍量时，向生成器传入 `--performance-thresholds '{"host.cpu.sha256_elapsed_ns":1000000}'`。该示例允许 1 毫秒的绝对差值，仅用于说明单位。先在相同配置下用独立的 A/A 实验验证容忍量。只有正式差值区间完全落入预设范围才能判等效。超出界限按指标方向区分改善和退化，区间跨界、两种实际先后顺序的点值对数不平衡，或任一顺序的中位差值与整体判定不一致时，结论未定。交叉比较只对相对参考改变单个因素的组合做阈值判定。
 
 干扰用例要留出 Guest 启停预算和足够长的重叠窗口。创建循环的负载必须跨越至少一次关机和重建。必要时用 `--timeout` 调整整个执行窗口的秒数。`--diagnostic` 用于工作机信息不足时的流程验证。更换协议、工作机配置和模拟器后重新做 A/A。
 

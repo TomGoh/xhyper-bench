@@ -83,6 +83,8 @@
 
 顶层快照列出用例与变体的公共定义，每个格记录本次执行所需的数据，默认每格只授权一次尝试。即使输入以套件引用用例，执行时也直接读取展开后的 `slots`。测试 `test_suite_order_and_identity` 逐项验证 UUID 和展开后的顺序。与运行时可直接交互的适配器实例保存在本地注册表。[解析入口](../../xhyper_bench/planning/resolver.py) · [规划测试](../../tests/test_planning.py)
 
+可选字段 `order_seed` 为非负整数，`performance_thresholds` 按指标名保存原单位的正数容忍量。解析器在调用后端校验之前先复制这两个字段，并将声明执行器摘要的适配器绑定到每个对应格的 `executor_sha256`。QEMU 后端还校验种子与实际顺序、指标方向和产物矩阵。冻结后更换种子或容忍量须另建计划。
+
 ## `xhyper_bench.planning.frozen`
 
 发布时，调用方把 `resolve_plan` 的新结果及按加载次序排列的扩展清单交给 `write_frozen_plan`。函数对含有 `extensions` 的内容进行规范 JSON 编码，本次编码在结尾包含一个换行字节。它计算 SHA-256，将结果加入 `content_sha256`，再次编码，原子发布完整文件。已有文件内容完全相同时重复发布成功，同一路径已有不同字节时会报冲突。

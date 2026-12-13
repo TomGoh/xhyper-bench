@@ -7,7 +7,7 @@ HOST = "qemu.host-only"
 VM = "qemu.secondary-linux"
 INTERFERENCE = "qemu.host-interference"
 MATCH = ("worker.placement", "worker.qemu.accel", "worker.qemu.sha256", "worker.launch", "worker.environment",
-         "worker.cpus", "worker.isolation", "host.kernel.release", "host.cpu.online_count",
+         "worker.cpus", "worker.isolation", "worker.executor", "host.driver.xhyper", "host.kernel.release", "host.cpu.online_count",
          "host.kernel.identity", "host.initrd.sha256", "manager.sha256")
 
 

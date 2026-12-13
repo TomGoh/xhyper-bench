@@ -4,8 +4,10 @@ import json
 from pathlib import Path
 
 from ..export import read_snapshot
+from ..files import digest
 from ..reporting import report
 from .experiment import validate_design
+from .lifecycle import GuestEndpoints
 
 
 def _quality(plan, summary, minimum_pairs):
@@ -81,8 +83,13 @@ def _performance(summary, thresholds):
             interval = contrast["median_95pct_interval"]
             status = _verdict(interval, direction, thresholds[metric])
             order = contrast["order_sensitivity"]
-            if order["unknown"]["pairs"] or not all(order[key]["point_pairs"]
-                                                     for key in ("reference_first", "candidate_first")):
+            strata = [order[key] for key in ("reference_first", "candidate_first")]
+            counts = [s["point_pairs"] for s in strata]
+            if order["unknown"]["pairs"] or not counts[0] or counts[0] != counts[1]:
+                status = "inconclusive"
+            # A stratum cannot establish a verdict, but a contradictory median can veto one.
+            elif any(_verdict([s["median_difference"]] * 2, direction, thresholds[metric]) != status
+                     for s in strata):
                 status = "inconclusive"
             comparisons.append(dict(instance_id=sig["instance_id"], metric_id=metric, unit=sig["unit"],
                                     direction=direction, variant_id=name, threshold=thresholds[metric],
@@ -96,6 +103,53 @@ def _performance(summary, thresholds):
     else:
         status = next(s for s in ("regression", "inconclusive", "improvement", "equivalent") if s in statuses)
     return dict(status=status, reference=summary["reference"], comparisons=comparisons)
+
+
+def _lifecycle_coverage(snapshot, directory):
+    """首试各端点的可观测性。超时后即使已有端点，仍不产生部分成绩。"""
+    attempts = {a["slot_id"]: a for a in snapshot["attempts"]
+                if a["authorized"] and a["attempt_no"] == 1}
+    receipts = {e["attempt_id"]: e for e in snapshot["evidence"]
+                if e["path"] == f"attempts/{e['attempt_id']}/raw/result.json"}
+    rows = []
+    for slot in snapshot["slots"]:
+        if slot.get("case_id") != "host.vm.lifecycle":
+            continue
+        attempt = attempts.get(slot["slot_id"], {})
+        item = receipts.get(attempt.get("attempt_id"))
+        row = dict(slot_id=slot["slot_id"], variant_id=slot["variant_id"],
+                   attempt_id=attempt.get("attempt_id"), reason=attempt.get("reason_code"),
+                   completed=attempt.get("completed") is True, last=None, waiting_for=None,
+                   first_ready=False, first_exit=False, next_ready=False, second_exit=False)
+        rows.append(row)
+        if not item:
+            continue
+        data = (Path(directory) / item["path"]).read_bytes()
+        if digest(data) != item["sha256"]:
+            raise ValueError("result changed during analysis")
+        result = json.loads(data)
+        point = result.get("last_endpoint")
+        if not point:
+            continue
+        if (point["operation_id"] != item["operation_id"] or point["host_boot_id"] != attempt["host_boot_id"]
+                or point["cycle"] not in (1, 2) or result.get("reason_code") == "guest_kernel_mismatch"):
+            continue
+        cycle, stage = point["cycle"], point["stage"]
+        order = GuestEndpoints.ORDER
+        previous = point["previous_stage"] if stage == "EARLY_EXIT" else stage
+        index = order.index(previous)
+        exited = previous == "EXIT" and point["value"] == 0
+        ready = index >= order.index("READY")
+        row.update(last=dict(cycle=cycle, stage=stage), first_ready=cycle == 2 or ready,
+                   first_exit=cycle == 2 or exited, next_ready=cycle == 2 and ready,
+                   second_exit=cycle == 2 and exited)
+        if previous != "EXIT":
+            row["waiting_for"] = order[index + 1]
+        elif exited and cycle == 1:
+            row["waiting_for"] = "CREATE"
+    return dict(planned=len(rows), authorized_first_attempts=sum(bool(row["attempt_id"]) for row in rows),
+                confirmed={key: sum(row[key] for row in rows) for key in
+                           ("first_ready", "first_exit", "next_ready", "second_exit", "completed")}, slots=rows)
 
 
 def check(directory, reference="reference", minimum_pairs=1):
@@ -115,13 +169,16 @@ def check(directory, reference="reference", minimum_pairs=1):
     if summary["coverage"]["first_attempt"]["completed"] != len(plan["slots"]):
         functional.append("incomplete_first_attempts")
     quality = _quality(plan, summary, minimum_pairs)
+    lifecycle = _lifecycle_coverage(snap, directory)
+    if any(row["completed"] and not row["second_exit"] for row in lifecycle["slots"]):
+        quality.append("missing_lifecycle_evidence")
     errors = functional + quality
     performance = (dict(status="blocked", comparisons=[]) if errors else
                    _performance(summary, plan.get("performance_thresholds")))
     if performance["status"] in ("regression", "inconclusive", "calibration_failed"):
         errors.append("performance:" + performance["status"])
     return dict(plan_id=summary["plan_id"], experiment_kind=summary["experiment_kind"], passed=not errors,
-                functional=dict(passed=not functional, errors=functional),
+                functional=dict(passed=not functional, errors=functional, lifecycle=lifecycle),
                 quality=dict(passed=not quality, errors=quality), performance=performance, errors=errors)
 
 

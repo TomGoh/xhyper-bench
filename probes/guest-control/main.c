@@ -186,7 +186,8 @@ static struct instance start(const char *mode, const char *mem, unsigned int tou
             _exit(126);
         execl(CROSVM, "crosvm", "run", "--hypervisor=xhyper", "--disable-sandbox",
               "--mem", mem, "--cpus", "2", "--initrd", "/guest/initrd-shell.img",
-              "-p", "quiet initcall_blacklist=arm_dmi_init", "/guest/Image", (char *)NULL);
+              // Klinux builds with zero runtime 8250 ports. crosvm supplies ttyS0.
+              "-p", "quiet 8250.nr_uarts=4 initcall_blacklist=arm_dmi_init", "/guest/Image", (char *)NULL);
         _exit(127);
     }
     close(in[0]);

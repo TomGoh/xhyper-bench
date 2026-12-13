@@ -6,6 +6,7 @@
 import copy
 import uuid
 
+from ..measurements import is_sha256_hex
 from .cases import resolve_cases
 from .registry import Registry
 from .scenario import resolve_scenario
@@ -43,6 +44,15 @@ def resolve_plan(author: dict, inventory: dict, registry: Registry) -> dict:
         variants=variants, cases=[case.record for case in cases],
         max_attempts_per_slot=author.get('max_attempts_per_slot', 1), slots=slots,
     ))
+    for key in ('order_seed', 'performance_thresholds'):
+        if key in author:
+            plan[key] = copy.deepcopy(author[key])
+    for slot in plan['slots']:
+        executor = getattr(registry.adapters[slot['adapter']], 'executor_sha256', None)
+        if executor is not None:
+            if not is_sha256_hex(executor):
+                fail('executor_sha256', 'expected SHA-256')
+            slot['executor_sha256'] = executor
     # 允许后端在取得资源前校验跨格约束，禁止依赖实际设备或修改冻结输入。
     for name in dict.fromkeys(slot['adapter'] for slot in slots):
         validate = getattr(registry.adapters[name], 'validate_plan', None)

@@ -58,6 +58,8 @@ def _validate(value, rule, path):
     if 'oneOf' in rule and sum(all(k in value for k in branch['required'])
                                for branch in rule['oneOf']) != 1:
         fail(path, 'choose exactly one of cases and suite')
+    if 'exclusiveMinimum' in rule and value <= rule['exclusiveMinimum']:
+        fail(path, f"must exceed {rule['exclusiveMinimum']}")
     if 'minimum' in rule and value < rule['minimum']:
         fail(path, f"minimum is {rule['minimum']}")
     if 'pattern' in rule and not re.fullmatch(rule['pattern'], value):

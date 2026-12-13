@@ -105,6 +105,11 @@ class QualityTests(unittest.TestCase):
         contrast = _plan_report(s, ".", "reference")["groups"][0]["comparisons"]["candidate"]
         self.assertEqual(sorted(d["pairs"] for d in contrast["order_sensitivity"].values()), [0, 2, 4])
 
+    def test_imbalanced_actual_order_is_inconclusive(self):
+        s = snapshot(margin=5)
+        s["events"][0]["event_seq"], s["events"][1]["event_seq"] = 2, 1
+        self.assertEqual(gate(s)["performance"]["status"], "inconclusive")
+
     def test_native_margin_primary_interval_and_direction(self):
         for delta, direction, blocks, status in [(10, "lower", 6, "regression"), (10, "higher", 6, "improvement"),
                                                  (0, "lower", 6, "equivalent"), (0, "lower", 4, "inconclusive")]:

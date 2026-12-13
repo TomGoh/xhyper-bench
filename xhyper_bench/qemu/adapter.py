@@ -5,6 +5,7 @@ from uuid import UUID
 from .. import isolation
 from ..files import digest, encoded, mkdir_durable, read_json
 from ..planning.validation import descriptor_digest
+from ..workloads import tools
 from . import cases, dispatch
 from .artifacts import bundle_identity, machine_id, sha256
 from .profiles import placement
@@ -36,16 +37,27 @@ def _verified_result(request, directory):
             or launch["claim"]["cpus"] != request["cpus"] or launch["claim"]["mode"] != request["isolation"]
             or digest(encoded(launch["normalized"])) != artifact["components"]["launch"]):
         raise ValueError("worker launch differs from request")
+    if not dispatch.executor_matches(request["slot"]):
+        raise ValueError("controller code changed during run")
     if type(result["completed"]) is not bool:
         raise ValueError("invalid completion")
+    if result["completed"]:
+        facts = result["facts"]
+        if (facts.get("host.driver.xhyper") is not True or not launch.get("kernel_release")
+                or facts.get("host.kernel.release") != launch["kernel_release"]
+                or facts.get("guest.mode") != "absent" and facts.get("guest.kernel.release") != launch["kernel_release"]):
+            raise ValueError("unverified running kernel or driver")
     return result
 
 
 def _measurements(slot, result, directory):
     name = slot["case_id"]
     provider = cases.PROVIDERS.get(name)
-    values = (provider.parse(name, slot["parameters"], (directory / "stdout.txt").read_text())
-              if provider else result["values"])
+    if provider:
+        kwargs = {"elapsed_ns": result["facts"].get("workload.elapsed_ns")} if provider is tools else {}
+        values = provider.parse(name, slot["parameters"], (directory / "stdout.txt").read_text(), **kwargs)
+    else:
+        values = result["values"]
     if values.keys() != slot["metrics"].keys():
         raise ValueError("incomplete workload output")
     rows = []
@@ -53,7 +65,8 @@ def _measurements(slot, result, directory):
         worker_time = definition["role"] == "worker"
         fields = {f: definition[f] for f in ("unit", "role", "metric_version", "start_event", "end_event")
                   if f in definition}
-        domain = "worker.monotonic" if worker_time else "host." + name
+        clock = definition.get("clock_type", "host.count" if name == "host.resources" else "host.monotonic")
+        domain = "worker.monotonic@" + result["operation_id"] if worker_time else clock + "@" + result["host_boot_id"]
         rows.append(dict(fields, metric_id=key, value=values[key], lower=None, upper=None,
                          observation_kind="point", coverage="complete", reason_code="observed",
                          clock_domain=domain, evidence_refs=["events.jsonl", "console.log", "result.json"]
@@ -78,12 +91,15 @@ def _checks(slot, result, directory):
                       ("host.kernel.identity", "host_kernel"), ("host.initrd.sha256", "host_initrd"),
                       ("manager.sha256", "manager"), ("xhyper.image.sha256", "image")):
         check(key, components[part], "launch.json")
+    check("worker.executor", launch["code_sha256"], "launch.json")
     check("worker.qemu.accel", launch["normalized"][-1], "launch.json")
     check("worker.environment", assessment["fingerprint"], "environment.json",
           "mismatch" if issues else "unknown" if unknown and not diagnostics else "verified")
     check("worker.isolation", launch["claim"]["mode"], "launch.json")
     check("worker.placement", launch["placement"], "launch.json")
-    for key in ("guest.mode", "host.kernel.release", "host.cpu.online_count", "worker.cpus"):
+    if "guest.kernel.release" in facts:
+        check("guest.kernel.release", facts["guest.kernel.release"], "result.json")
+    for key in ("guest.mode", "host.driver.xhyper", "host.kernel.release", "host.cpu.online_count", "worker.cpus"):
         check(key, facts.get(key), "result.json")
     return checks
 
@@ -92,6 +108,7 @@ class QemuAdapter:
     """一格一次冷启动。重连只清理原操作，不会发起第二次启动。"""
 
     manages_case_timeout = True
+    executor_sha256 = dispatch.LOADED_SHA256
 
     def __init__(self, state_root, inventory):
         self.root = Path(state_root).resolve() / "qemu"
@@ -110,6 +127,8 @@ class QemuAdapter:
         self.checkpoint = fn
 
     def validate_plan(self, plan):
+        if dispatch.code_identity() != self.executor_sha256:
+            raise ValueError("restart after changing executor code")
         cases.validate_plan(plan)
         for slot in plan["slots"]:
             settings = slot["profiles"]["worker"]["settings"]
@@ -144,13 +163,15 @@ class QemuAdapter:
     def probe(self, slot):
         """检查本地文件和实际工作机。远端文件由工作机再次打开并核实。"""
         try:
+            if not dispatch.executor_matches(slot):
+                return dict(ready=False, reason_code="executor_mismatch")
             settings = self._settings(slot)
             if self.pool:
                 ready = self.pool.available(slot)
                 return dict(ready=ready, actual_target_id=slot["target_id"] if ready else None,
                             verification="pending_worker")
             target = machine_id(self.config)
-            actual, _ = bundle_identity(Path(settings["bundle"]), settings["executable"])
+            actual, _, _ = bundle_identity(Path(settings["bundle"]), settings["executable"])
             matches = actual == {k: slot["artifact"].get(k) for k in ("sha256", "components", "commits")}
             return dict(ready=matches and target == slot["target_id"], actual_target_id=target,
                         actual_artifact_sha256=actual["sha256"], actual_artifact_components=actual["components"])
@@ -162,6 +183,8 @@ class QemuAdapter:
         slot = operation["slot"]
         if not before["ready"]:
             return dict(ready=False, reason_code=before.get("reason_code", "qemu_preflight_mismatch"))
+        if not dispatch.executor_matches(slot):
+            return dict(ready=False, reason_code="executor_mismatch")
         if descriptor_digest(cases.descriptor(slot["case_id"])) != slot["case_sha256"]:
             return dict(ready=False, reason_code="workload_definition_changed")
         settings = self._settings(slot)
@@ -173,8 +196,10 @@ class QemuAdapter:
         settings = self._settings(slot)
         if digest(encoded(settings)) != state["settings_sha256"]:
             raise ValueError("execution settings changed")
+        if not dispatch.executor_matches(slot):
+            raise ValueError("executor changed before launch")
         request = dict(settings, operation_id=operation["operation_id"], payload_sha256=operation["payload_sha256"],
-                       slot=slot, command=cases.command(slot), code_sha256=dispatch.code_identity())
+                       slot=slot, command=cases.command(slot), code_sha256=slot["executor_sha256"])
         directory = self._dir(operation)
         if self.pool:
             self.pool.run(request, directory, self.checkpoint)

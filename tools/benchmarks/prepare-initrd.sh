@@ -2,6 +2,7 @@
 # Keep cpio metadata (including device nodes) without extracting the initrd as root.
 set -eu
 export LC_ALL=C
+export PYTHONPATH="$(CDPATH= cd -- "$(dirname -- "$0")"/../.. && pwd)"
 exec python3 -B - "$@" <<'PY'
 import argparse
 import gzip
@@ -14,6 +15,8 @@ import stat
 import subprocess
 import tempfile
 
+from xhyper_bench.qemu.images import decompress, kernel_identity, split_archive
+
 parser = argparse.ArgumentParser(prog="prepare-initrd.sh",
     description="Install static AArch64 tools into a gzipped newc Host initrd")
 parser.add_argument("--base", required=True, type=Path, help="original Host initrd")
@@ -21,6 +24,7 @@ parser.add_argument("--probe", required=True, type=Path, help="static xhb-probe"
 parser.add_argument("--out", required=True, type=Path, help="new file, must not exist")
 parser.add_argument("--tools", type=Path, help="output root from tools/benchmarks/build.sh")
 parser.add_argument("--guest-control", type=Path, help="install this helper into both initrds")
+parser.add_argument("--kernel", required=True, type=Path, help="same Klinux Image as the packed Primary")
 args = parser.parse_args()
 
 
@@ -46,31 +50,6 @@ def executable(data, name):
     return data
 
 
-def split_archive(data):
-    """Return original record spans, allowing in-place replacement in the stream."""
-    entries = {}
-    start = 0
-    while True:
-        head = data[start:start+110]
-        check(len(head) == 110 and head[:6] == b"070701", "expected a newc archive")
-        fields = [int(head[i:i+8], 16) for i in range(6, 110, 8)]
-        end_name = start + 110 + fields[11]
-        body = (end_name + 3) & ~3
-        end = body + fields[6]
-        stop = (end + 3) & ~3
-        check(stop <= len(data) and fields[11] > 1 and data[end_name-1] == 0,
-              "truncated cpio entry")
-        name = data[start+110:end_name-1].decode()
-        if name == "TRAILER!!!":
-            check(not any(data[stop:]), "expected a single cpio archive")
-            return entries
-        path = PurePosixPath(name)
-        check(not path.is_absolute() and ".." not in path.parts and path not in entries,
-              f"invalid or duplicate archive member {name}")
-        entries[path] = (start, stop, fields, memoryview(data)[body:end])
-        start = stop
-
-
 def entry(path, mode, payload, ino):
     name = str(path).encode() + b"\0"
     fields = (ino, mode, 0, 0, 2 if stat.S_ISDIR(mode) else 1, 0, len(payload),
@@ -79,8 +58,12 @@ def entry(path, mode, payload, ino):
     return header + bytes(-len(header) % 4) + payload + bytes(-len(payload) % 4)
 
 
-def pack(data, additions, control=None):
+def pack(data, additions, kernel=None, control=None):
     entries = split_archive(data)
+    if kernel is not None and PurePosixPath("guest/Image") in entries:
+        old = entries[PurePosixPath("guest/Image")][2]
+        check(stat.S_ISREG(old[1]) and old[4] == 1, "invalid Guest Image")
+        additions["guest/Image"] = (0o100644, kernel)
     if control:
         for member in ("sbin/crosvm", "guest/Image", "guest/initrd-shell.img"):
             item = entries.get(PurePosixPath(member))
@@ -91,11 +74,11 @@ def pack(data, additions, control=None):
         guest = entries[PurePosixPath("guest/initrd-shell.img")]
         check(guest[2][4] == 1, "nested initrd must not be hard linked")
         additions["guest/initrd-shell.img"] = (
-            0o100644, pack(gzip.decompress(guest[3]), {"sbin/bench-guest-control": control}))
+            0o100644, pack(decompress(guest[3]), {"sbin/bench-guest-control": control}))
 
     pending = {PurePosixPath(name): spec for name, spec in additions.items()}
     for path in list(pending):
-        check(path not in entries or (control and str(path) == "guest/initrd-shell.img"),
+        check(path not in entries or (kernel is not None and str(path) in ("guest/Image", "guest/initrd-shell.img")),
               f"refusing to overwrite existing {path}")
         for parent in path.parents:
             if parent == PurePosixPath("."):
@@ -145,8 +128,10 @@ def build():
     if args.guest_control:
         helper = (0o100755, executable(args.guest_control.read_bytes(), args.guest_control))
         additions["sbin/bench-guest-control"] = helper
-    with gzip.open(args.base, "rb") as src:
-        image = pack(src.read(), additions, control=helper)
+    kernel = args.kernel.read_bytes()
+    release, config_digest = kernel_identity(kernel)
+    print(release, config_digest, args.kernel)
+    image = pack(decompress(args.base.read_bytes()), additions, kernel, helper)
     args.out.parent.mkdir(exist_ok=True, parents=True)
     with tempfile.NamedTemporaryFile(dir=args.out.parent) as tmp:
         tmp.write(image)

@@ -117,7 +117,7 @@ class Console:
             self._send(f'xbcommand_part={chunk}; xbcmd="$xbcmd$xbcommand_part"\n'.encode("ascii"), deadline)
         # Buffer output on the Host before transmission. Unsolicited kernel
         # messages during the run cannot masquerade as lines from the tool.
-        # FD 9 carries live diagnostics only for dedicated helper debug builds.
+        # FD 9 carries authenticated stage markers and optional diagnostic text.
         helper = command.startswith("/sbin/bench-guest-control ")
         auxiliary = "9>&1 " if helper else ""
         progress = f"XHB_PROGRESS={nonce} " if helper else ""

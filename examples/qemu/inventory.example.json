@@ -22,32 +22,48 @@
   },
   "artifact_sets": {
     "reference": {
-      "sha256": "3c3745280c44a6e60ce63552a6bb09ff86cb33305016fd4cd5d2f676fc12dde4",
+      "sha256": "a8ac3f2c94b1f5b893b53598bece255d507b5935407531be16e69e589f8c6284",
       "components": {
         "image": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "manager": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "host_kernel": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
         "host_initrd": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
         "launch": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-        "qemu": "1111111111111111111111111111111111111111111111111111111111111111"
+        "qemu": "1111111111111111111111111111111111111111111111111111111111111111",
+        "guest_kernel": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "host_config": "2222222222222222222222222222222222222222222222222222222222222222",
+        "crosvm": "3333333333333333333333333333333333333333333333333333333333333333",
+        "control": "4444444444444444444444444444444444444444444444444444444444444444",
+        "probe": "5555555555555555555555555555555555555555555555555555555555555555",
+        "guest_initrd": "6666666666666666666666666666666666666666666666666666666666666666",
+        "tool_manifest": "7777777777777777777777777777777777777777777777777777777777777777"
       },
       "commits": {
-        "xhyper": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "xhyper": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "host": "dddddddddddddddddddddddddddddddddddddddd"
       },
       "directory": "/example/only/reference"
     },
     "candidate": {
-      "sha256": "57c14e98139c5948c868528cb7dc75478f34c84b9444a5009c30febb6adf1154",
+      "sha256": "9475d97693bda3c92a89ed96afa19fc7e0a376e3772a51c2a90f0f427f090f1c",
       "components": {
         "image": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "manager": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "host_kernel": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
         "host_initrd": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
         "launch": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-        "qemu": "1111111111111111111111111111111111111111111111111111111111111111"
+        "qemu": "1111111111111111111111111111111111111111111111111111111111111111",
+        "guest_kernel": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "host_config": "2222222222222222222222222222222222222222222222222222222222222222",
+        "crosvm": "3333333333333333333333333333333333333333333333333333333333333333",
+        "control": "4444444444444444444444444444444444444444444444444444444444444444",
+        "probe": "5555555555555555555555555555555555555555555555555555555555555555",
+        "guest_initrd": "6666666666666666666666666666666666666666666666666666666666666666",
+        "tool_manifest": "7777777777777777777777777777777777777777777777777777777777777777"
       },
       "commits": {
-        "xhyper": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        "xhyper": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "host": "dddddddddddddddddddddddddddddddddddddddd"
       },
       "directory": "/example/only/candidate"
     }

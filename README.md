@@ -8,7 +8,7 @@ xhyper-bench 用同一份实验计划测量一个或多个系统版本。计划�
 
 ## 测量 Primary VM
 
-使用 `--plugin builtin:qemu` 加载随包的 QEMU 适配器。以原始 XHyper 和 Manager 构建运行测试，通过工作机和 Linux 用户态测量 Host 启动、CPU、内存、调度、定时唤醒及虚拟化接口的开销。可以改变 Guest 的负载条件来评价它对同一项 Host 操作的影响。
+使用 `--plugin builtin:qemu` 加载随包的 QEMU 适配器。以原始 XHyper 和 Manager 构建运行测试，通过工作机和 Linux 用户态测量 Host 启动、CPU、内存、调度、定时唤醒及虚拟化接口的开销。Primary 与 Secondary 使用同一份内建 XHyper 驱动的 Klinux 内核。按镜像字节、启动身份和运行期应答核验被测对象，用相同计时窗口对比有无 Guest 时的 Host 开销。报告区分同镜像校准、提交对照和 Guest 干扰。正式性能结论需要在计划中预先声明容忍量。
 
 [本机运行与隔离要求](docs/modules/qemu.md) · [构建测试 initrd](docs/modules/qemu-worker.md) · [实验设计与对照](docs/qemu-xhyper-baseline.md) · [示例计划](examples/qemu/)
 

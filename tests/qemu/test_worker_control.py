@@ -13,6 +13,7 @@ from xhyper_bench.qemu.lifecycle import GuestEndpoints, _load_result, _validate_
 _FAKE_CROSVM = """#!/usr/bin/env python3
 import os, sys, time, uuid
 assert sys.argv[1:3] == ["run", "--hypervisor=xhyper"]
+assert "8250.nr_uarts=4" in sys.argv[sys.argv.index("-p") + 1].split()
 if os.getenv("EARLY_EXIT"):
     sys.exit(0)
 print("XHYPER_D42_SHELL_READY", flush=True)

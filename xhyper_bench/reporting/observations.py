@@ -231,6 +231,8 @@ def _classify(row, slot, attempt, plan, checks, conflicted_paths):
     settings = _profile_settings(slot)
     # 变体内部必须与自己的预期值一致，比较签名中保留可配对性。
     factors = slot.get("variant_conditions", {})
+    if "executor_sha256" in slot:
+        settings["worker.executor"] = ("worker", {"value": slot["executor_sha256"], "enforcement": "required"})
     for key, expected in factors.items():
         settings[key] = (key.split(".", 1)[0], {"value": expected, "enforcement": "required"})
     conditions, missing, conflicts, degraded = _conditions(
@@ -288,8 +290,10 @@ def _classify(row, slot, attempt, plan, checks, conflicted_paths):
                  "metric_definition": definition, "independent_unit": unit_kind or raw_unit,
                  "instance_id": instance_id,
                  **{k: slot.get(k) for k in ("adapter", "case_id", "case_version", "parameters", "roles",
-                                              "case_sha256", "timeout_s")},
+                                              "case_sha256", "timeout_s", "stage_timeouts", "executor_sha256")},
                  **{k: row.get(k) for k in ("metric_id", "metric_version", "window", "role", "unit")}}
+    if slot.get("adapter") == "qemu":
+        signature["target_id"] = slot.get("target_id")
     # Boot identity determines the origin of a clock. Durations within separate boots
     # can share a declared clock type when the metric endpoints otherwise agree.
     clock_domain = validate_clock_domain(
