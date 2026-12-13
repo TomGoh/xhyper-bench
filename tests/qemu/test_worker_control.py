@@ -41,8 +41,11 @@ class ControlTests(unittest.TestCase):
         mock.chmod(0o700)
         src = Path(__file__).resolve().parents[2] / "probes/guest-control/main.c"
         cls.binary = base / "control"
-        subprocess.run(["cc", "-std=c11", "-Werror", "-O2", "-Wall", "-Wextra", "-pthread",
-                        f'-DCROSVM="{mock}"', str(src), "-o", str(cls.binary)], check=True, timeout=30)
+        cls.debug_binary = base / "control-debug"
+        cmd = ["cc", "-std=c11", "-Werror", "-O2", "-Wall", "-Wextra", "-pthread",
+               f'-DCROSVM="{mock}"', str(src)]
+        subprocess.run([*cmd, "-o", cls.binary], check=True, timeout=30)
+        subprocess.run([*cmd, "-DXHB_GUEST_DEBUG", "-o", cls.debug_binary], check=True, timeout=30)
 
     def invoke(self, mode, *args, **env):
         return subprocess.run([self.binary, mode, "256", "64" if mode == "memory" else "0", *args],
@@ -54,6 +57,16 @@ class ControlTests(unittest.TestCase):
         records = _validate_vms(result.stdout.splitlines(), "host")
         self.assertEqual(len(records), 2)
         self.assertNotEqual(self.invoke("lifecycle", FAIL_STATUS="33").returncode, 0)
+
+    def test_diagnostic_traffic_separate_from_measurement(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "debug.log"
+            result = subprocess.run(["sh", "-c", 'exec "$1" lifecycle 256 0 9>"$2" 2>&1',
+                                     "sh", self.debug_binary, log],
+                                    text=True, capture_output=True, check=True, timeout=10)
+            self.assertEqual(len(_validate_vms(result.stdout.splitlines(), "host")), 2)
+            self.assertIn("VMM> ", log.read_text())
+            self.assertIn("VMM< ", log.read_text())
 
     def test_guest_interference(self):
         for mode in ("idle", "memory", "cpu"):

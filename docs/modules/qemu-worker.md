@@ -75,3 +75,8 @@ tools/benchmarks/prepare-initrd.sh --base "$BASE_INITRD" \
 - `--guest-control` 可省略。提供时，原始归档须自带静态 crosvm、`guest/Image` 和 `guest/initrd-shell.img`。打包工具同时更新两层 initrd，检查新增程序和 crosvm 均为静态 AArch64 小端 ELF 可执行文件。仅做 Host 测试可省略此选项，原有 Guest 内容保持不变。
 
 同一组有无 Guest 对照应使用同一份完整的测试 initrd，只有启动条件变化。将输出及其 SHA-256 纳入对应构建清单。更新任意工具后重新生成清单并展开计划。
+
+
+## 控制通道调试
+
+排查缺失的应答时可用 `-DXHB_GUEST_DEBUG` 重新编译控制程序，并重新打包测试 initrd。双向 VMM 控制台诊断字节通过文件描述符 9 单独写入串口。标准输出和标准错误仍交给工作量摘要校验。此构建会增加控制台流量，须单独生成清单并使用 `analysis_set=diagnostic`。不得把调试轮次替换进正常构建的成绩。

@@ -142,7 +142,7 @@ static char *receive(struct instance *vm, const char *kind)
 static void send_line(struct instance *vm, const char *line)
 {
 #ifdef XHB_GUEST_DEBUG
-    fprintf(stderr, "VMM< %s\n", line);
+    dprintf(9, "VMM< %s\n", line);
 #endif
     require(fprintf(vm->in, "%s\n", line) > 0 && fflush(vm->in) == 0, "Guest write");
 }
