@@ -17,6 +17,6 @@ clean:
 	$(RM) xhb-probe xhb-node
 
 # 双端测量单独构建，普通探针保持原有的命令行及回执格式。
-xhb-node: $(SOURCES) node.c probe.h FORCE
-	$(CC) $(CPPFLAGS) -DXHB_NODE -D_GNU_SOURCE $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror \
-		$(SOURCES) node.c -o $@ $(LDFLAGS) -pthread
+xhb-node: $(SOURCES) node.c pin.c probe.h FORCE
+	$(CC) $(CPPFLAGS) -DXHB_NODE -DXHB_PIN -D_GNU_SOURCE $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror \
+		$(SOURCES) node.c pin.c -o $@ $(LDFLAGS) -pthread

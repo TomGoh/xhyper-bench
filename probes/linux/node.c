@@ -5,12 +5,34 @@
 #include "probe.h"
 #include <inttypes.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
 static uint64_t starts[MAX_SAMPLES][MAX_FIELDS];
 static const char *token;
+static int first_cpu;
+static long first_moves;
+
+static long migrations(void)
+{
+    FILE *f = fopen("/proc/thread-self/sched", "r");
+    if (!f) return -1;
+    char line[256];
+    long count = -1;
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "se.nr_migrations : %ld", &count) == 1) break;
+    fclose(f);
+    return count;
+}
+
+void node_pinned(void)
+{
+    first_cpu = sched_getcpu();
+    first_moves = migrations();
+}
+
 
 void window_start(unsigned i, unsigned field, uint64_t start)
 {
@@ -42,6 +64,7 @@ static void peer(const char *mode, const char *cpu, const char *size)
 {
     int busy = !strcmp(mode, "memory");
     pin_cpu(decimal(cpu, 1023));
+    node_pinned();
     unsigned mib = decimal(size, 128);
     if (!mib) errx(1, "zero peer working set");
     size_t bytes = (size_t)mib << 20;
@@ -83,7 +106,7 @@ static void peer(const char *mode, const char *cpu, const char *size)
     puts("]}");
     fflush(stdout);
     command("QUIT\n");
-    printf("DONE %s\n", token);
+    printf("DONE %s %d %d %ld %ld\n", token, first_cpu, sched_getcpu(), first_moves, migrations());
     exit(0);
 }
 
@@ -99,7 +122,7 @@ void node_open(int *argc, char ***argv)
     char boot[37];
     if (!f || fscanf(f, "%36[0-9a-f-]", boot) != 1) errx(1, "no boot identity");
     fclose(f);
-    printf("HELLO %s %s %ld\n", token, boot, (long)getpid());
+    printf("HELLO2 %s %s %ld\n", token, boot, (long)getpid());
     fflush(stdout);
     command("GO\n");
     const char *mode = (*argv)[2];
@@ -123,6 +146,6 @@ void node_close(const struct run *r)
     puts("]");
     fflush(stdout);
     command("QUIT\n");
-    printf("DONE %s\n", token);
+    printf("DONE %s %d %d %ld %ld\n", token, first_cpu, sched_getcpu(), first_moves, migrations());
 }
 #endif

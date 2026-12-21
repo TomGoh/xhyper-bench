@@ -9,7 +9,7 @@ import json
 
 from . import probes
 
-CASES = tuple(k for k in probes.CASES if k.startswith("host.memory.") or k == "host.cpu.fixed")
+CASES = tuple(k for k in probes.CASES if k.startswith("host.memory.") or k == "host.cpu.fixed") + tuple(probes.NODE_CASES)
 # A bound for each node relative to the controller, not an estimated correction.
 DRIFT_PPM = 500
 MAX_GAP_NS = 20_000_000
@@ -19,10 +19,14 @@ def descriptor(name, role):
     """两侧复用同一负载和参数校验，按执行角色命名指标、时钟域。"""
     if name not in CASES or role not in ("host", "guest"):
         raise ValueError("unsupported workload")
-    case = deepcopy(probes.CASES[name])
+    case = deepcopy((probes.NODE_CASES if name in probes.NODE_CASES else probes.CASES)[name])
     metrics = {}
     for key, definition in case["metrics"].items():
         definition.update(role=role, allowed_observation_kinds=["point"])
+        definition.setdefault("evidence_scope", "iteration")
+        if name == "host.memory.mapping":
+            definition.update(allowed_observation_kinds=["point", "unknown"],
+                              required_conditions=[role + ".window_verified"])
         definition["clock_type"] = definition["clock_type"].replace("host.", role + ".", 1)
         metrics[key.replace("host.", role + ".", 1)] = definition
     case["metrics"] = metrics
@@ -72,13 +76,79 @@ def _progress(peer, mode, cpu, mib):
     events = peer["events"]
     if (not isinstance(events, list) or len(events) > 300000 or not all(map(_uint, events))
             or any(a >= b for a, b in zip([peer["start"], *events], [*events, peer["end"]]))
+            or any(b - a < 100000 for a, b in zip([peer["start"], *events], events))
             or peer["copies"] < len(events)
             or (mode == "idle" and (events or peer["copies"]))):
         raise ValueError("invalid progress")
     return events
 
 
-def evaluate(raw, name, params, role, mode, cpu, mib):
+def pin_result(raw, name, params):
+    """诊断只核验接口、数据和释放，不从一次成功推断内核内部迁移。"""
+    data = object_json(raw["output"])
+    expected = list(probes.validate(name, params).values())
+    if (name not in probes.PIN_CASES or data["case"] != name or data["version"] != 1
+            or not _uint(data["version"]) or not _uint(data["page_size"])
+            or data["page_size"] not in (4096, 16384, 65536)
+            or data["args"] != expected or not all(map(_uint, data["args"]))
+            or not _uint(data["elapsed_ns"]) or not data["elapsed_ns"]):
+        raise ValueError("invalid diagnostic response")
+    ((start,),) = raw["starts"]
+    if not _uint(start):
+        raise ValueError("missing origin")
+    end = start + data["elapsed_ns"]
+    _bounds(raw["host"], start, end)
+    cpus = [params["cpu"]] + ([params["second_cpu"]] if name == probes.SHARED else [])
+    workers = data["workers"]
+    if not isinstance(workers, list) or len(workers) != len(cpus):
+        raise ValueError("missing worker")
+    if (any(not _uint(w["tid"]) or not w["tid"] for w in workers)
+            or len({w["tid"] for w in workers}) != len(workers)
+            or workers[0]["tid"] != raw["host"]["pid"]):
+        raise ValueError("unbound pin worker")
+    result = dict(pages=params["pages"], bytes_per_worker=params["pages"] * data["page_size"],
+                  migration_triggered=None, api_completed=False, registration_calls_overlap=None)
+    for cpu, w in zip(cpus, workers):
+        if (not _uint(w["cpu"]) or w["cpu"] != cpu or type(w["verified"]) is not bool
+                or not all(type(w[k]) is int for k in ("setup", "pin", "read", "release"))
+                or not _uint(w["start"]) or not _uint(w["end"])):
+            raise ValueError("invalid worker status")
+        if not w["setup"] and not start <= w["start"] < w["end"] <= end:
+            raise ValueError("request outside window")
+    if any(not w["pin"] and w["release"] for w in workers):
+        return dict(result, status="release_failed")
+    if any(w["setup"] for w in workers):
+        return dict(result, status="setup_unavailable" if all(
+            w["setup"] in (0, -1, -2, -13, -38, -95) for w in workers) else "setup_failed")
+    if any(w["pin"] for w in workers):
+        return dict(result, status="pin_failed")
+    if any(w["read"] or not w["verified"] for w in workers):
+        return dict(result, status="verification_failed")
+    if name == probes.SHARED:
+        # A barrier proves simultaneous ownership, not simultaneous kernel execution.
+        result["registration_calls_overlap"] = max(w["start"] for w in workers) < min(w["end"] for w in workers)
+    return dict(result, status="api_verified", api_completed=True, elapsed_ns=data["elapsed_ns"])
+
+
+def window_evidence(start, end, main_bounds, peer_bounds, peer):
+    """按最坏时钟偏移核验单个连续窗口，不跨操作借用相邻进度。"""
+    lo, hi = main_bounds
+    left, right = peer_bounds
+    if peer["start"] + right > start + lo or peer["end"] + left < end + hi:
+        return dict(reason="peer_not_resident", points=0)
+    if peer["mode"] == "idle":
+        return dict(reason="verified", points=0)
+    events = peer["events"]
+    a = bisect_right(events, start + hi - left)
+    b = bisect_left(events, end + lo - right)
+    if b - a < 2:
+        return dict(reason="insufficient_progress", points=max(0, b - a))
+    gap = max(events[a] + right - start - lo, end + hi - events[b - 1] - left,
+              max(events[i] - events[i - 1] + right - left for i in range(a + 1, b)))
+    return dict(reason="progress_gap" if gap > MAX_GAP_NS else "verified", points=b - a, gap_ns=gap)
+
+
+def evaluate(raw, name, params, role, mode, cpu, mib, *, evidence=None):
     """复算原生样本，并返回按样本和子区间排列的进度计数及公共指标。"""
     if mode not in ("absent", "idle", "memory") or (role == "guest" and mode == "absent"):
         raise ValueError("invalid treatment")
@@ -90,7 +160,7 @@ def evaluate(raw, name, params, role, mode, cpu, mib):
         raise ValueError("missing sample windows")
     windows = []
     last = 0
-    for row, offsets in zip(samples, starts):
+    for iteration, (row, offsets) in enumerate(zip(samples, starts)):
         # Mapping reports touch, map, unmap. Only wall time encloses CPU counters.
         order = [1, 0, 2] if name == "host.memory.mapping" else [0]
         if not isinstance(offsets, list) or len(offsets) != len(order):
@@ -100,29 +170,30 @@ def evaluate(raw, name, params, role, mode, cpu, mib):
             if not _uint(start) or start < last or not _uint(start + row[i]):
                 raise ValueError("invalid sample order")
             last = start + row[i]
-            windows.append((start, last))
-    lo, hi = _bounds(raw[role], windows[0][0], last)
+            windows.append((start, last, iteration, i))
+    bounds = _bounds(raw[role], windows[0][0], last)
     counts = []
     if mode == "absent":
         if raw.get("peer") is not None or "guest" in raw:
             raise ValueError("unexpected peer")
     else:
         peer = raw["peer"]
-        events = _progress(peer, mode, cpu, mib)
-        left, right = _bounds(raw["guest" if role == "host" else "host"], peer["start"], peer["end"])
-        for start, end in windows:
-            if peer["start"] + right > start + lo or peer["end"] + left < end + hi:
-                raise ValueError("peer not resident throughout sample")
-            if mode == "idle":
-                continue
-            # A peer timestamp t may occur anywhere in [t+left,t+right].
-            a = bisect_right(events, start + hi - left)
-            b = bisect_left(events, end + lo - right)
-            if b - a < 2:
-                raise ValueError("insufficient in-window progress")
-            if (events[a] + right - start - lo > MAX_GAP_NS
-                    or end + hi - events[b - 1] - left > MAX_GAP_NS
-                    or any(events[i] - events[i - 1] + right - left > MAX_GAP_NS for i in range(a+1, b))):
-                raise ValueError("progress gap")
-            counts.append(b - a)
+        _progress(peer, mode, cpu, mib)
+        peer_bounds = _bounds(raw["guest" if role == "host" else "host"], peer["start"], peer["end"])
+        for start, end, iteration, field in windows:
+            result = window_evidence(start, end, bounds, peer_bounds, peer)
+            keys = list(values)
+            if name == "host.memory.mapping":
+                keys = ["host.memory." + ("touch_ns", "mmap_ns", "munmap_ns")[field]]
+            if evidence is not None:
+                evidence.append(dict(result, iteration=iteration, field=field, start_ns=start, end_ns=end,
+                                     scope="batch" if name == probes.BATCH else "iteration"))
+            if mode == "memory":
+                counts.append(result["points"])
+            if result["reason"] != "verified":
+                # Never drop only the difficult iterations from an aggregate.
+                for key in keys:
+                    values[key] = None
+    if all(v is None for v in values.values()):
+        raise ValueError("no verified metric")
     return {k.replace("host.", role + ".", 1): v for k, v in values.items()}, counts

@@ -47,11 +47,54 @@ static void make_cycle(uint32_t *next, size_t bytes, unsigned stride, uint32_t s
     }
 }
 
+#ifdef XHB_NODE
+/* A homogeneous batch of untouched anonymous mappings. Keep all mappings live
+ * until the end of the timed batch. No page faults, frees or sleeps are added
+ * to extend short windows. The gaps between timestamps include loop overhead. */
+static void mmap_batch(struct run *r, size_t bytes)
+{
+    unsigned warm = r->args[1], repeats = r->args[2], n = r->args[4];
+    if (r->nargs != 5 || n < 2 || n > 4096 || repeats > 64 || warm > 8 ||
+        (uint64_t)n * bytes > (64ULL << 30) || sizeof(void *) < 8)
+        errx(1, "invalid batch limits");
+    void **maps = allocate(n * sizeof(*maps));
+    uint64_t *ticks = allocate((n + 1) * sizeof(*ticks));
+    r->durations = allocate(repeats * n * sizeof(*ticks));
+    memset(maps, 0, n * sizeof(*maps));
+    memset(ticks, 0, (n + 1) * sizeof(*ticks));
+    for (unsigned i = 0; i < warm + repeats; i++) {
+        ticks[0] = now_ns();
+        for (unsigned j = 0; j < n; j++) {
+            maps[j] = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                           MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+            if (maps[j] == MAP_FAILED) err(1, "batch mmap");
+            ticks[j + 1] = now_ns();
+        }
+        if (i >= warm) {
+            window_start(i - warm, 0, ticks[0]);
+            r->samples[i - warm][0] = ticks[n] - ticks[0];
+            for (unsigned j = 0; j < n; j++)
+                r->durations[(i - warm) * n + j] = ticks[j + 1] - ticks[j];
+        }
+        for (unsigned j = 0; j < n; j++) CHECK(munmap(maps[j], bytes));
+    }
+    CHECK(munmap(ticks, (n + 1) * sizeof(*ticks)));
+    CHECK(munmap(maps, n * sizeof(*maps)));
+}
+#endif
+
 void memory_run(struct run *r, size_t page_size)
 {
     if (r->args[3] < 64 || r->args[3] > 131072)
         errx(1, "size_kib outside 64..131072");
     size_t bytes = r->args[3] * 1024UL;
+#ifdef XHB_NODE
+    if (is_case(r, "host.memory.mmap-batch")) {
+        if (bytes % page_size) errx(1, "unaligned mapping");
+        mmap_batch(r, bytes);
+        return;
+    }
+#endif
     if (is_case(r, "host.memory.mapping") || is_case(r, "host.memory.first-touch")) {
         if (r->nargs != 4 || bytes % page_size) errx(1, "invalid mapping size");
         mapping(r, bytes, page_size);

@@ -7,7 +7,7 @@ import subprocess
 
 from ..files import digest, encoded
 from ..workloads import coexistence, probes
-from . import design, stream
+from . import design, stream, topology
 from .device import Device
 
 
@@ -42,10 +42,15 @@ def _observations(slot, raw, values):
         raise ValueError("incomplete metric set")
     for key, value in values.items():
         spec = slot["metrics"][key]
+        verified = value is not None
+        if role + ".window_verified" in spec.get("required_conditions", ()):
+            checks.append(dict(key=role + ".window_verified", metric_id=key, value=verified,
+                               status="verified" if verified else "unknown", evidence_refs=["measurement.json"]))
         metrics.append(dict(metric_id=key, role=role, metric_version=spec["metric_version"], unit=spec["unit"],
-                            value=value, lower=None, upper=None, observation_kind="point", coverage="complete",
+                            value=value, lower=None, upper=None, observation_kind="point" if verified else "unknown",
+                            coverage="complete" if verified else "partial",
                             clock_domain=spec["clock_type"]+"@"+raw[role]["boot"],
-                            reason_code="observed", evidence_refs=["measurement.json"]))
+                            reason_code="observed" if verified else "unverified_window", evidence_refs=["measurement.json"]))
     return dict(checks=checks, metrics=metrics)
 
 
@@ -94,7 +99,10 @@ class AndroidAdapter:
             raise ValueError("executor drift")
         device = self.device(slot)
         raw["counters_before"] = device.telemetry()
+        raw["threads_before"] = device.threads(snapshot)
         stream.measure(device, operation, snapshot, self.checkpoint, raw)
+        raw["threads_after"] = device.threads(snapshot)
+        raw["placement"] = topology.placement(slot, raw)
         raw["counters_after"] = device.telemetry()
         raw["after"] = device.snapshot(slot)
         outcome = dict(completed=False, start_state="confirmed", observation_end="interrupted",
@@ -104,15 +112,24 @@ class AndroidAdapter:
         role, _, mode = design.roles(slot)
         name, params = design.workload(slot)
         try:
-            values, counts = coexistence.evaluate(raw, name, params, role, mode,
-                                                   slot["parameters"]["peer_cpu"], slot["parameters"]["peer_mib"])
             if coexistence.object_json(raw["output"])["page_size"] != snapshot["nodes"][role]["page_bytes"]:
                 raise ValueError("wrong page size")
-            raw["progress_per_window"] = counts
+            if name in probes.PIN_CASES:
+                result = raw["diagnostic"] = coexistence.pin_result(raw, name, params)
+                if not result["api_completed"]:
+                    return dict(outcome, reason_code=result["status"], observation_end="target_exit")
+                values = {name + ".roundtrip_ns": result["elapsed_ns"]}
+            else:
+                raw["windows"] = []
+                values, counts = coexistence.evaluate(
+                    raw, name, params, role, mode, slot["parameters"]["peer_cpu"], slot["parameters"]["peer_mib"],
+                    evidence=raw["windows"])
+                raw["progress_per_window"] = counts
             outcome.update(_observations(slot, raw, values))
         except (ValueError, KeyError, TypeError, IndexError):
             return dict(outcome, reason_code="unverified_measurement")
-        outcome.update(completed=True, observation_end="endpoint", reason_code="observed")
+        reason = "partial_measurement" if None in values.values() else "observed"
+        outcome.update(completed=True, observation_end="endpoint", reason_code=reason)
         return outcome
 
     def collect(self, operation, run_result, preset_state):

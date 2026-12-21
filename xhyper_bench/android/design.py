@@ -43,25 +43,33 @@ def register(registry):
             factors["guest.mode"] = dict(type="enum", values=list(MODES))
         if scene in (CROSS, HOST):
             factors.update({"host." + k: dict(type="string") for k in VARIABLE})
-        controls = ["host.fixed", "host.page_bytes", "host.online", "host.ram_class", "host.product"]
+        controls = ["host.fixed", "host.page_bytes", "host.online", "host.ram_class", "host.product", "host.layout"]
         if scene not in (CROSS, HOST):
             controls.extend("host." + k for k in VARIABLE)
         if scene == SECONDARY:
             controls.extend(("guest.page_bytes", "guest.online"))
+        policy = dict.fromkeys(controls, "must_match")
+        window = "guest.window_verified" if scene == SECONDARY else "host.window_verified"
+        policy[window] = "record_only"
         registry.scenarios[scene] = dict(
             roles=["host"] if scene == HOST else ["host", "guest"],
             independent_unit="guest_instance" if scene == SECONDARY else "host_boot",
-            condition_policy={**dict.fromkeys(controls, "must_match"), **dict.fromkeys(factors, "allowed_to_vary")},
+            condition_policy={**policy, **dict.fromkeys(factors, "allowed_to_vary")},
             variant_conditions=factors)
     for namespace, role, scenes in (("host", "host", [HOST]), ("primary", "host", [COEXIST, CROSS]),
                                     ("guest", "guest", [SECONDARY])):
         suite = []
         for name in coexistence.CASES:
+            if name in probes.PIN_CASES and namespace != "host":
+                continue
             case = coexistence.descriptor(name, role)
             case_id = "android." + name.replace("host.", namespace + ".", 1)
             case["parameters"].update(peer_cpu=dict(type="integer", minimum=0, maximum=1023, default=1),
                                       peer_mib=dict(type="integer", minimum=1, maximum=128, default=8))
             caps = {role: ["memory-probe" if ".memory." in name else "cpu-probe"]}
+            if name in probes.PIN_CASES:
+                caps = {"host": ["gup-test-exclusive" if name == probes.PIN else "io-uring-fixed"]}
+                del case["parameters"]["peer_cpu"], case["parameters"]["peer_mib"]
             if role == "guest":
                 caps["host"] = ["memory-progress"]
             if namespace == "primary":
@@ -73,7 +81,7 @@ def register(registry):
                 metric["required_components"] = required
             case.update(adapter="android", roles=list(caps), capabilities=caps, scenarios=scenes)
             registry.cases[case_id, 1] = case
-            if ".memory." in name:
+            if ".memory." in name and name not in probes.NODE_CASES:
                 suite.append(dict(case_id=case_id, case_version=1))
         registry.suites["android." + namespace + ".memory", 1] = suite
 
@@ -87,7 +95,9 @@ def validate_plan(plan):
     cells, fixed, builds = {}, set(), {}
     blocks = defaultdict(set)
     for slot in plan["slots"]:
-        workload(slot)
+        name, _ = workload(slot)
+        if name in probes.PIN_CASES and (scene != HOST or plan["analysis_set"] != "diagnostic"):
+            raise PlanError("pin tests require a host-only diagnostic plan")
         if slot["profiles"]["host"]["id"] not in ("android", "android.d52"):
             raise PlanError("expected Android host")
         if slot["timeout_s"] > 120:

@@ -11,6 +11,9 @@ struct run {
     unsigned nargs, fields;
     uint64_t samples[MAX_SAMPLES][MAX_FIELDS];
     const char *sha256;
+#ifdef XHB_NODE
+    uint64_t *durations;
+#endif
 };
 
 #define CHECK(call) do { if ((call) < 0) err(1, "%s", #call); } while (0)
@@ -29,6 +32,10 @@ void vm_run(struct run *r, size_t page_size);
 void sha256_run(struct run *r);
 
 #ifdef XHB_NODE
+#ifdef XHB_PIN
+void pin_run(struct run *r, long page_size);
+#endif
+void node_pinned(void);
 void node_open(int *argc, char ***argv);
 void node_close(const struct run *r);
 void window_start(unsigned i, unsigned field, uint64_t start);

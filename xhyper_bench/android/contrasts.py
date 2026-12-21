@@ -46,8 +46,11 @@ def _replay(path, slot, op, obs):
         if (node["token"] != token or node["exit"] != 0
                 or node["boot"] != raw["snapshot"]["nodes"][key]["boot"]):
             raise ValueError("unbound receiver")
+    evidence = []
     values, counts = coexistence.evaluate(raw, name, params, role, mode, slot["parameters"]["peer_cpu"],
-                                          slot["parameters"]["peer_mib"])
+                                          slot["parameters"]["peer_mib"], evidence=evidence)
+    if "windows" in raw and raw["windows"] != evidence:
+        raise ValueError("inconsistent window evidence")
     if values[obs["metric_id"]] != obs["value"] or counts != raw["progress_per_window"]:
         raise ValueError("measurement replay failed")
     stats = {"value":obs["value"]}

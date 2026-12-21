@@ -47,7 +47,7 @@ jobs:
 
       - name: Validate Android plans without a device
         run: |
-          for plan in host-only coexistence secondary kernel-matrix; do
+          for plan in host-only coexistence secondary kernel-matrix mmap-batch uring-fixed; do
             .venv/bin/xhyper-bench --plugin builtin:android plan "examples/android/$plan.json" \
               --inventory examples/android/inventory.example.json --out "$RUNNER_TEMP/android-$plan.json"
           done

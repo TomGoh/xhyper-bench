@@ -81,17 +81,46 @@ CASES = {
 }
 
 
+# Explicit opt-in: legacy runners cannot emit per-operation batch evidence.
+BATCH = "host.memory.mmap-batch"
+NODE_CASES = {
+    BATCH: _case({"host.memory.mmap_batch_ns_per_op": "ns/op"},
+                 size_kib=_SIZE, batch_size=_integer(2048, 2, 4096)),
+}
+NODE_CASES[BATCH]["parameters"]["repetitions"]["maximum"] = 64
+NODE_CASES[BATCH]["parameters"]["warmup"]["maximum"] = 8
+NODE_CASES[BATCH]["metrics"]["host.memory.mmap_batch_ns_per_op"].update(
+    metric_version=2, evidence_scope="batch", clock_type="host.monotonic")
+
+
+PIN = "host.memory.pin-longterm"
+FIXED = "host.memory.uring-fixed"
+SHARED = "host.memory.memfd-concurrent"
+PIN_CASES = (PIN, FIXED, SHARED)
+for _name in PIN_CASES:
+    _spec = _case({_name + ".roundtrip_ns": "ns"}, pages=_integer(64, 1, 256))
+    _spec["parameters"].update(warmup=_integer(0, 0, 0), repetitions=_integer(1, 1, 1))
+    if _name == SHARED:
+        _spec["parameters"]["second_cpu"] = _integer(1, 0, 1023)
+    NODE_CASES[_name] = _spec
+
+
 def validate(case_id, parameters):
     """检查参数、补齐默认值并约束链长，避免工作集退化为单点访问。"""
-    if case_id not in CASES or not isinstance(parameters, dict):
+    table = NODE_CASES if case_id in NODE_CASES else CASES
+    if case_id not in table or not isinstance(parameters, dict):
         raise ValueError("unknown probe or invalid parameters")
-    specs = CASES[case_id]["parameters"]
+    specs = table[case_id]["parameters"]
     if parameters.keys() - specs.keys():
         raise ValueError(f"unknown parameter for {case_id}")
     args = {name: checked_value(parameters.get(name, spec["default"]), spec, name)
             for name, spec in specs.items()}
+    if case_id == SHARED and args["second_cpu"] == args["cpu"]:
+        raise ValueError("shared pin workers need separate CPUs")
     if "size_kib" in args:
         size = args["size_kib"]
+        if case_id == BATCH and size * args["batch_size"] > 64 * 1024**2:
+            raise ValueError("batch exceeds 64 GiB virtual address limit")
         if size & (size - 1):
             raise ValueError("size_kib must be a power of two")
         if size * 1024 < 16 * args.get("stride_bytes", 64):
@@ -117,7 +146,7 @@ def _uint(value):
 
 
 def _samples(stdout, case_id, args):
-    if not isinstance(stdout, str) or len(stdout) > 512 * 1024:
+    if not isinstance(stdout, str) or len(stdout) > (6 * 1024 * 1024 if case_id == BATCH else 512 * 1024):
         raise ValueError("invalid probe response")
     try:
         doc = json.loads(stdout, object_pairs_hook=_object)
@@ -127,9 +156,11 @@ def _samples(stdout, case_id, args):
             "completed", "clock_pair_ns", "empty_ns"}
     if case_id == "host.cpu.fixed":
         keys.add("sha256")
+    if case_id == BATCH:
+        keys.add("durations_ns")
     if not isinstance(doc, dict) or doc.keys() != keys:
         raise ValueError("unexpected probe fields")
-    if (not all(_uint(doc[k]) for k in keys - {"case", "args", "samples", "sha256"})
+    if (not all(_uint(doc[k]) for k in keys - {"case", "args", "samples", "sha256", "durations_ns"})
             or doc["version"] != 1 or doc["case"] != case_id or not doc["resolution_ns"]
             or doc["page_size"] not in (4096, 16384, 65536)
             or doc["args"] != list(args.values()) or not all(map(_uint, doc["args"]))):
@@ -153,6 +184,15 @@ def _samples(stdout, case_id, args):
             raise ValueError("duration below clock resolution")
     if case_id == "host.cpu.fixed" and doc["sha256"] != _SHA256:
         raise ValueError("invalid workload checksum")
+    if case_id == BATCH:
+        batches = doc["durations_ns"]
+        if not isinstance(batches, list) or len(batches) != len(rows):
+            raise ValueError("missing batch")
+        for durations, (elapsed,) in zip(batches, rows):
+            if (not isinstance(durations, list) or len(durations) != args["batch_size"]
+                    or not all(_uint(v) and v >= doc["resolution_ns"] for v in durations)
+                    or sum(durations) != elapsed):
+                raise ValueError("invalid per-operation timing")
     return rows, doc["page_size"]
 
 
@@ -162,6 +202,8 @@ def parse(case_id, parameters, stdout):
     rows, page_size = _samples(stdout, case_id, args)
     times = sorted(row[0] for row in rows)
     duration = median(times)
+    if case_id == BATCH:
+        return {"host.memory.mmap_batch_ns_per_op": duration / args["batch_size"]}
     if case_id == "host.cpu.fixed":
         return {
             "host.cpu.sha256_elapsed_ns": duration,

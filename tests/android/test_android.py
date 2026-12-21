@@ -106,8 +106,8 @@ class Integration(unittest.TestCase):
         cls.build = TemporaryDirectory()
         cls.addClassCleanup(cls.build.cleanup)
         cls.binary = Path(cls.build.name)/"node"
-        subprocess.run(["cc","-O2","-D_GNU_SOURCE","-DXHB_NODE","-std=gnu11","-Wall","-Wextra","-Werror",
-                        "main.c","memory.c","cpu.c","events.c","vm.c","node.c","-pthread","-o",cls.binary],
+        subprocess.run(["cc","-O2","-D_GNU_SOURCE","-DXHB_NODE","-DXHB_PIN","-std=gnu11","-Wall","-Wextra","-Werror",
+                        "main.c","memory.c","cpu.c","events.c","vm.c","node.c","pin.c","-pthread","-o",cls.binary],
                        cwd=REPO/"probes/linux",check=True,timeout=30)
 
     def setUp(self):

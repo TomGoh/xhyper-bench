@@ -42,6 +42,13 @@ elif "echo gone" in script:
     pid = script.split("test ! -d /proc/")[1].split(";")[0]
     assert not Path("/proc", pid).exists()
     print(boot, "gone", sep="\n")
+elif "CPU implementer" in script:
+    for cpu in range(8):
+        print("core",cpu,"0x41","0xd05" if cpu<6 else "0xd41")
+    print("cache 3 0-7")
+elif "Cpus_allowed_list" in script:
+    for cpu in range(4):
+        print(cpu,100+cpu,200,cpu,cpu,0,1000)
 elif "MemAvailable" in script:
     print("Mlocked: 3456")
 elif "MemTotal" in script:

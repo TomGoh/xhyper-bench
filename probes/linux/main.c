@@ -65,6 +65,19 @@ static void publish(const struct run *r, long page_size, uint64_t resolution,
         printf("]");
     }
     printf("]");
+#ifdef XHB_NODE
+    if (r->durations) {
+        printf(",\"durations_ns\":[");
+        for (unsigned i = 0; i < r->args[2]; i++) {
+            printf("%s[", i ? "," : "");
+            for (unsigned j = 0; j < r->args[4]; j++)
+                printf("%s%" PRIu64, j ? "," : "", r->durations[i * r->args[4] + j]);
+            printf("]");
+        }
+        printf("]");
+        CHECK(munmap(r->durations, r->args[2] * r->args[4] * sizeof(uint64_t)));
+    }
+#endif
     if (r->sha256) printf(",\"sha256\":\"%s\"", r->sha256);
     puts("}");
     if (fflush(stdout) || ferror(stdout)) errx(1, "incomplete probe output");
@@ -82,6 +95,9 @@ int main(int argc, char **argv)
     if (r.args[1] > 1024 || !r.args[2] || r.args[2] > MAX_SAMPLES)
         errx(1, "invalid warmup or repetitions");
     pin_cpu(r.args[0]);
+#ifdef XHB_NODE
+    node_pinned();
+#endif
     long page_size = sysconf(_SC_PAGESIZE);
     if (page_size < 1) errx(1, "page size unavailable");
     struct timespec resolution;
@@ -98,9 +114,20 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < 1000; i++) __asm__ volatile("" ::: "memory");
     uint64_t empty = now_ns() - start;
 
+#ifdef XHB_PIN
+    if (is_case(&r, "host.memory.pin-longterm") || is_case(&r, "host.memory.memfd-concurrent") ||
+        is_case(&r, "host.memory.uring-fixed")) {
+        pin_run(&r, page_size);
+        node_close(&r);
+        return 0;
+    }
+#endif
     if (is_case(&r, "host.cpu.fixed")) sha256_run(&r);
     else if (is_case(&r, "host.timer.event")) timer_run(&r);
     else if (is_case(&r, "host.ipc.pipe") || is_case(&r, "host.ipc.futex")) ipc_run(&r);
+#ifdef XHB_NODE
+    else if (is_case(&r, "host.memory.mmap-batch")) memory_run(&r, page_size);
+#endif
     else if (is_case(&r, "host.memory.first-touch") || is_case(&r, "host.memory.mapping") ||
              is_case(&r, "host.memory.random") || is_case(&r, "host.memory.page-stride"))
         memory_run(&r, page_size);

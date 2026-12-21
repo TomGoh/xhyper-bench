@@ -10,7 +10,7 @@ import subprocess
 from uuid import UUID
 
 from ..files import digest, encoded, read_json
-from . import design
+from . import design, topology
 
 # No register dumps, global process control or device writes.
 _HASH = r"""
@@ -137,12 +137,15 @@ class Device:
                 and (h["page_bytes"] != 4096 or _cpus(h["online"]) != set(range(8))
                      or launch["ram_gib"] not in (4, 8))):
             raise ValueError("D52 profile mismatch")
+        if profile["id"] == "android.d52":
+            h["layout"] = topology.d52(self.read("host", topology.CPU_INFO))
         ram_class = int(launch["ram_gib"])
         if not ram_class * 0.65 < h["ram_kib"] / 2**20 <= ram_class:
             raise ValueError("memory capacity mismatch")
         facts = {"host.product":product, "host.ram_class":ram_class, "host.page_bytes":h["page_bytes"],
                  "host.online":h["online"], "host.fixed":digest(encoded(
                      {k:v for k,v in parts.items() if k not in design.VARIABLE}))}
+        facts["host.layout"] = digest(encoded(h.get("layout", {"online": h["online"]})))
         facts.update({"host."+key:parts[key] for key in design.VARIABLE})
         nodes = {"host":h}
         if not present:
@@ -174,6 +177,8 @@ class Device:
             facts.update({"guest.page_bytes": g["page_bytes"], "guest.online": g["online"]})
         for which, node in nodes.items():
             cpu = slot["parameters"]["cpu" if which == role else "peer_cpu"]
+            if "second_cpu" in slot["parameters"] and slot["parameters"]["second_cpu"] not in _cpus(node["online"]):
+                raise ValueError("second CPU offline")
             if cpu not in _cpus(node["online"]):
                 raise ValueError("requested CPU offline")
         if ".cpu." in slot["case_id"]:
@@ -182,6 +187,13 @@ class Device:
                 raise ValueError("hash utility mismatch")
         return dict(nodes=nodes, facts=facts, components=parts, target=launch["target_id"],
                     provenance=_sha(launch["evidence_sha256"]))
+
+    def threads(self, snapshot):
+        guest = snapshot["nodes"].get("guest")
+        if not guest:
+            return {}
+        cmd = "owner=" + str(int(guest["pid"])) + "\n" + topology.THREADS
+        return topology.threads(self.read("host", cmd))
 
     def telemetry(self):
         """只记录软件统计。缺项不补零，不用运行结果筛选样本。"""

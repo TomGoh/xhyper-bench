@@ -60,7 +60,7 @@ def measure(device, operation, snapshot, checkpoint, raw):
             stack.callback(_close, proc)
             streams[role] = proc
             hello, proof, boot, pid = _line(proc).split()
-            if (hello != "HELLO" or proof != token or boot != snapshot["nodes"][role]["boot"]
+            if (hello != "HELLO2" or proof != token or boot != snapshot["nodes"][role]["boot"]
                     or not pid.isdecimal() or int(pid) <= 1):
                 raise ValueError("foreign node")
             record.update(boot=boot, pid=int(pid))
@@ -84,8 +84,13 @@ def measure(device, operation, snapshot, checkpoint, raw):
             record = raw[role]
             record["after"] = _clock(proc)
             _send(proc, "QUIT")
-            if _line(proc) != "DONE " + record["token"] or proc.stdout.read(1):
+            done, token, first, last, begin, end = _line(proc).split()
+            if done != "DONE" or token != record["token"] or proc.stdout.read(1):
                 raise ValueError("out of sequence")
+            cpu = slot["parameters"]["cpu" if role == main else "peer_cpu"]
+            record.update(cpu=int(first), last_cpu=int(last), migrations=[int(begin), int(end)])
+            if record["cpu"] != cpu or record["last_cpu"] != cpu or begin != end:
+                raise ValueError("probe placement changed")
             record["exit"] = proc.wait(timeout=5)
             if record["exit"] != 0:
                 raise ValueError("nonzero receiver exit")
