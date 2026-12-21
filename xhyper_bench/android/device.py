@@ -11,15 +11,16 @@ from uuid import UUID
 
 from ..files import digest, encoded, read_json
 from . import design, topology
+from . import serial as uart
 
 # No register dumps, global process control or device writes.
 _HASH = r"""
 set -eu
-hash() { result=$(sha256sum "$1"); printf '%s\n' "${result%% *}"; }
+xhb_file_digest() { result=$(sha256sum "$1"); printf '%s\n' "${result%% *}"; }
 """
 _BASE = _HASH + """
 cat /proc/sys/kernel/random/boot_id
-hash /sys/kernel/notes
+xhb_file_digest /sys/kernel/notes
 cat /sys/devices/system/cpu/online
 awk '/^MemTotal:/ {print $2}' /proc/meminfo
 getconf PAGE_SIZE 2>/dev/null || awk '/^KernelPageSize:/ {print $2 * 1024; exit}' /proc/self/smaps
@@ -30,22 +31,22 @@ getprop ro.product.device
 getprop ro.build.fingerprint
 slot=$(getprop ro.boot.slot_suffix)
 case "$slot" in _a|_b|'') ;; *) exit 2 ;; esac
-hash "/dev/block/by-name/boot$slot"
+xhb_file_digest "/dev/block/by-name/boot$slot"
 test "$(id -u)" = 0
 # List only VM descriptor owners, never export command lines or process tables.
 for d in /proc/[0-9]*; do
     [ -r "$d/comm" ] || continue
     read -r name < "$d/comm" || continue
     case "$name" in crosvm*) ;; *) continue ;; esac
-    ls "$d/fd" >/dev/null
-    for fd in "$d"/fd/*; do
-        link=$(readlink "$fd") || continue
-        case "$link" in *xhyper-vm*) ;; *) continue ;; esac
+    # crosvm holds duplicates of the VM descriptor for vCPUs. Report the
+    # owning process once. Multiple different owners must still be rejected.
+    descriptors=$(ls -l "$d/fd")
+    if printf '%s\n' "$descriptors" | grep -q ' -> anon_inode:xhyper-vm$'; then
         printf 'VM %s ' "${d##*/}"
         awk '{print $22}' "$d/stat"
-        hash "$d/exe"
+        xhb_file_digest "$d/exe"
         grep -hiE 'vcpu[ _:-]*[0-9]+' "$d"/task/*/comm | wc -l
-    done
+    fi
 done
 """
 
@@ -105,6 +106,14 @@ class Device:
             raise ValueError("device query failed")
         return r.stdout.decode("utf-8").splitlines()
 
+    def _serial(self, message):
+        # The launcher/supervisor may not be the process holding the VM fd.
+        record = read_json(Path(self.config["launch_record"]))
+        if not record.get("guest"):
+            raise ValueError("missing Guest serial identity")
+        return uart.request(self.config["guest_serial"], record["host_boot_id"],
+                            record["components"]["crosvm"], record["guest"]["configuration"]["relay"], message)
+
     def executable(self, role):
         return _path(self.config[role + "_probe"])
 
@@ -122,7 +131,7 @@ class Device:
             raise ValueError("wrong deployment")
         if launch.get("kernel_commit") != slot["artifact"].get("commits", {}).get("kernel"):
             raise ValueError("unbound kernel commit")
-        host = self.read("host", _BASE + "hash " + self.executable("host") + "\n" + _HOST)
+        host = self.read("host", _BASE + "xhb_file_digest " + self.executable("host") + "\n" + _HOST)
         h = _base(host)
         probe, serial, product, system, boot = host[5:10]
         if not serial or digest(serial.encode()) != _sha(self.config["serial_sha256"]):
@@ -166,7 +175,12 @@ class Device:
                     or [int(pid),int(start)] != [guest["pid"],guest["start_ticks"]]
                     or int(count) < 1 or int(count) != guest["vcpus"]):
                 raise ValueError("unconfirmed VM owner")
-            data = self.read("guest", _BASE + "hash " + self.executable("guest"))
+            if "guest_serial" in self.config:
+                if "guest_shell" in self.config or self.executable("guest") != "/node":
+                    raise ValueError("ambiguous guest channel")
+                data = uart.facts(self.read("host", self._serial("INFO")))
+            else:
+                data = self.read("guest", _BASE + "xhb_file_digest " + self.executable("guest"))
             g = nodes["guest"] = _base(data)
             if (len(data) != 6 or data[5] != parts["guest_probe"] or g["notes"] != parts["guest_notes"]
                     or g["boot"] != guest["boot_id"] or g["boot"] == h["boot"]
@@ -182,8 +196,10 @@ class Device:
             if cpu not in _cpus(node["online"]):
                 raise ValueError("requested CPU offline")
         if ".cpu." in slot["case_id"]:
+            if role == "guest" and "guest_serial" in self.config:
+                raise ValueError("serial fixture supports memory probes only")
             tool = "/system/bin/sha256sum" if role == "host" else "/bin/busybox"
-            if self.read(role, _HASH + "hash " + tool) != [parts[role+"_hash_tool"]]:
+            if self.read(role, _HASH + "xhb_file_digest " + tool) != [parts[role+"_hash_tool"]]:
                 raise ValueError("hash utility mismatch")
         return dict(nodes=nodes, facts=facts, components=parts, target=launch["target_id"],
                     provenance=_sha(launch["evidence_sha256"]))
@@ -210,6 +226,10 @@ awk '/^(nr_foll_pin_|pgmigrate_|thp_migration_|compact_stall|oom_kill)/ {print $
         return counters
 
     def start(self, role, token, args, snapshot):
+        if role == "guest" and "guest_serial" in self.config:
+            script = self._serial("NODE " + " ".join([token, *args]))
+            return subprocess.Popen(self.command("host", script), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
         path = self.executable(role)
         expected = snapshot["components"][role+"_probe"]
         script = ('set -eu; result=$(sha256sum ' + path + '); test "${result%% *}" = ' + expected
@@ -221,5 +241,7 @@ awk '/^(nr_foll_pin_|pgmigrate_|thp_migration_|compact_stall|oom_kill)/ {print $
         # A reused PID is ambiguous. Never signal an unrelated process.
         if type(pid) is not int or pid <= 1:
             return False
+        if role == "guest" and "guest_serial" in self.config:
+            return self.read("host", self._serial(f"GONE {pid}")) == [boot, "gone"]
         script = f"set -eu; cat /proc/sys/kernel/random/boot_id; test ! -d /proc/{pid}; echo gone"
         return self.read(role, script) == [boot, "gone"]

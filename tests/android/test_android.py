@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from xhyper_bench.android import design, plugin
+from xhyper_bench.android.calibration import audit
 from xhyper_bench.android.experiment import experiment
 from xhyper_bench.engine import Engine
 from xhyper_bench.export import export_snapshot
@@ -154,6 +155,10 @@ class Integration(unittest.TestCase):
             export_snapshot(snap,self.engine.evidence_root(pid),dest)
             r = report([dest])["plans"][0]
             self.assertTrue(r["finalized"])
+            diagnostics = audit(dest)
+            self.assertFalse(diagnostics["eligible_for_freeze"])  # primary data cannot tune itself
+            self.assertEqual(len(diagnostics["measurements"]), 2)
+            self.assertTrue(all(m["windows"] for m in diagnostics["measurements"]))
             self.assertEqual(len(r["observations"]),2*len(p["slots"]), r["coverage"]["all_attempts"])
             for obs in r["observations"]:
                 self.assertEqual(obs["eligibility"],"eligible")

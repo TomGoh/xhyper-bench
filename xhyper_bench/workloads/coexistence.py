@@ -148,6 +148,10 @@ def window_evidence(start, end, main_bounds, peer_bounds, peer):
     return dict(reason="progress_gap" if gap > MAX_GAP_NS else "verified", points=b - a, gap_ns=gap)
 
 
+class UnverifiedWindows(ValueError):
+    """所有计时窗已核验，但没有完整合格的指标。"""
+
+
 def evaluate(raw, name, params, role, mode, cpu, mib, *, evidence=None):
     """复算原生样本，并返回按样本和子区间排列的进度计数及公共指标。"""
     if mode not in ("absent", "idle", "memory") or (role == "guest" and mode == "absent"):
@@ -195,5 +199,5 @@ def evaluate(raw, name, params, role, mode, cpu, mib, *, evidence=None):
                 for key in keys:
                     values[key] = None
     if all(v is None for v in values.values()):
-        raise ValueError("no verified metric")
+        raise UnverifiedWindows("no verified metric")
     return {k.replace("host.", role + ".", 1): v for k, v in values.items()}, counts

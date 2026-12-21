@@ -6,7 +6,7 @@ xhyper-bench 用同一份实验计划测量一个或多个系统版本。计划�
 
 项目为多种实机平台和 QEMU 建立可复现的性能基线，分别测量 XHyper、PrimaryVM 与 SecondaryVM。跨平台共享工作量和指标定义，先在相同平台和条件内比较版本与共存开销。完整目标覆盖计算、内存、图形、存储、网络、调度、虚拟化接口和生命周期。各平台的实际覆盖见[负载目录](docs/workload-catalog.md)。
 
-已有 Linux 本地进程和 QEMU AArch64 执行路径。实验性的 [Android 后端](docs/android.md)支持离线规划、D52 配置、双向内存测量协议及三版内核与三种运行状态的交叉实验。已用本机双进程验证，实机兼容性待核对。PD2508 的控制仍在设计中。[PD2508 方案](docs/pd2508-baseline.md) · [QEMU 方案](docs/qemu-xhyper-baseline.md)
+已有 Linux 本地进程和 QEMU AArch64 执行路径。实验性的 [Android 后端](docs/android.md)支持离线规划、D52 配置、双向内存测量协议及三版内核与三种运行状态的交叉实验。D52 已在一次 Android 宿主启动中验证最小 Linux Guest 的双向测量。完整 OpenHarmony 系统和多次独立启动的基线仍待验证。PD2508 的控制仍在设计中。[PD2508 方案](docs/pd2508-baseline.md) · [QEMU 方案](docs/qemu-xhyper-baseline.md)
 
 ## 测量 Primary VM
 

@@ -1,0 +1,36 @@
+#!/bin/sh
+B=/bin/busybox
+export PATH=/bin
+$B mount -t proc proc /proc
+$B mount -t sysfs sysfs /sys
+$B mount -t devtmpfs devtmpfs /dev
+test -e /dev/ttyS1 || $B mknod /dev/ttyS1 c 4 65
+echo "XHB guest init"
+$B stty -F /dev/ttyS1 115200 raw -echo icrnl || exit 1
+exec 3<>/dev/ttyS1
+echo "XHB guest ready" >&3
+set -f
+while IFS= read -r line <&3; do
+  set -- $line
+  test "$#" -ge 2 || continue
+  key="$1"; shift
+  case "$key" in *[!0-9a-f]*|'') continue;; esac
+  op="$1"; shift
+  echo "XHB$key" >&3
+  ret=0
+  case "$op" in
+    INFO)
+      $B cat /proc/sys/kernel/random/boot_id >&3
+      $B sha256sum /sys/kernel/notes >&3
+      $B cat /sys/devices/system/cpu/online >&3
+      $B awk '/^MemTotal:/ {print $2}' /proc/meminfo >&3
+      $B awk '/^KernelPageSize:/ {print $2 * 1024;exit}' /proc/self/smaps >&3
+      $B sha256sum /node >&3 ;;
+    GONE) case "$1" in *[!0-9]*|'') ret=1;; *) $B cat /proc/sys/kernel/random/boot_id >&3; test ! -d /proc/$1 && echo gone >&3 || ret=1;; esac;;
+    NODE) /node "$@" <&3 >&3 || ret=$? ;;
+    OFF) echo "XHB guest shutdown"; $B poweroff -f ;;
+    *) ret=1;;
+  esac
+  echo "END$key$ret" >&3
+done
+$B poweroff -f
