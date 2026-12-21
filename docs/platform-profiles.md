@@ -1,12 +1,14 @@
 # 平台 Profile 与公平性检查
 
+[按 Profile 查找测试手册](profiles/README.md) · [海信 D52](profiles/d52.md) · [Android 实机执行协议](android.md)
+
 ## Profile 的职责
 
 Profile 按**平台与执行位置上的操作系统**匹配，描述可重复的配置、对设置的实际读取方式、验证用的短测和可用能力。硬件与 OS 相同，后端或被测提交不同时，可以用同一个 Profile。套件负责选择测什么，实验计划负责声明这次允许怎样变化。
 
 - 每个执行角色解析自己的 Profile。例如物理设备上的 Android Host、Host 启动的桌面 Linux Guest、QEMU `virt` 中由 XHyper 启动的 Linux Host，以及外层 Linux QEMU 工作机。QEMU 的外层工作机与模拟机的内层系统各有实际配置和限制。
-- 首期设计两个专用组合。物理 PD2508 Android Host 按 N80/N90 的同一族基础配置匹配，保留需要区别的设备能力。QEMU AArch64 `virt` 使用 Linux Host 和单列的 Linux 工作机环境。Linux 实机、T11206、RK3588 和其他设备后续可各自加入操作系统组合的预设。名称与支持状态来自实际注册的配置及验证记录。
-- 解析顺序为默认 Profile、匹配的平台和 OS Profile、场景项、显式覆盖（支持布尔、整数、有限浮点数、字符串与数组）。计划保存最终字段值、强弱约束策略 `enforcement`（`required` / `best_effort` / `record_only`）、来源及 Profile 版本。子 Profile 收窄范围以及场景/作者覆盖均继承有效 `enforcement`，不会把 `best_effort` 静默提级为 `required`；场景条件策略设为 `record_only` 时同时将 `required` 与 `best_effort` 统一降级为 `record_only`。一个明确指定的预设如果无法解析，应给出具体错误。自动匹配未命中时可以使用默认 Profile。
+- Android 已注册通用宿主、海信 D52 宿主和 OpenHarmony Guest。QEMU 注册 Linux Host、Linux Guest 与工作机。PD2508 保留设计参照。其他机型的接入状态以实际注册与测试证据为准。
+- 每个角色按顺序合并角色默认 Profile、一个最具体的匹配 Profile、场景项、显式覆盖（支持布尔、整数、有限浮点数、字符串与数组）。计划保存最终字段值、强弱约束策略 `enforcement`（`required` / `best_effort` / `record_only`）、来源及 Profile 版本。子 Profile 收窄范围以及场景/作者覆盖均继承有效 `enforcement`，不会把 `best_effort` 静默提级为 `required`。场景条件策略设为 `record_only` 时同时将 `required` 与 `best_effort` 统一降级为 `record_only`。一个明确指定的预设如果无法解析，应给出具体错误。自动匹配未命中时可以使用默认 Profile。
 - 默认 Profile 提供通用采集、时间边界、超时和只读环境信息。通过用户提供的设置及对应读取器，可以补足必要条件。平台未识别且关键条件缺少证据时，仍可按安全可执行的范围记录单次数据，比较结果按缺失的核验项标注。
 - 持久设置由后端按项登记前值和拟写值，等待检查点落盘后才修改设备。恢复前先核对设备、启动身份和现值。若第三方已改写设置，保留其值并报告 `partial`。仍有写入者、前值不可核实或恢复结果不明时返回 `held_unknown` 并保持占用。
 - 本地插件通过 [`prepare(slot, *, checkpoint)`](extensions.md#接入本地程序) 逐项登记持久设置，恢复器须提供每项读回证明。设置前值和环境变量保存在权限为 `0600` 的本机文件内。公开恢复记录只保留键名、摘要和核验结果。
