@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "scenario": "android.host-only",
+  "pairing": "paired",
+  "max_attempts_per_slot": 1,
+  "order_seed": 20261221,
+  "blocks": [
+    {
+      "block_id": "round1",
+      "variant_order": [
+        "base-absent"
+      ]
+    }
+  ],
+  "variants": {
+    "base-absent": {
+      "target": "phone",
+      "artifact_set": "base",
+      "variant_conditions": {
+        "host.kernel": "f8e67f32c4492d57489d66c68beb9a35fa6df37c963afea6dbb2daaa9d14c3a4",
+        "host.boot": "f5a5686d6be543cb795a8756495e3b1d475f06ffc70ce6961cf59a4b01bea5e8",
+        "host.kernel_notes": "639bdcab07ea8d712de3e986fd6b0974931961355a4103aa08cd8fdf4e038c0a"
+      }
+    }
+  },
+  "cases": [
+    {
+      "case_id": "android.host.memory.first-touch",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 32768
+      }
+    }
+  ]
+}

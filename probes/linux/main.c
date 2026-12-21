@@ -72,6 +72,9 @@ static void publish(const struct run *r, long page_size, uint64_t resolution,
 
 int main(int argc, char **argv)
 {
+#ifdef XHB_NODE
+    node_open(&argc, &argv);
+#endif
     if (argc < 5 || argc > MAX_ARGS + 2)
         errx(1, "usage: xhb-probe CASE CPU WARMUP REPETITIONS [ARGS...]");
     struct run r = {.name = argv[1], .nargs = argc - 2, .fields = 1};
@@ -107,5 +110,8 @@ int main(int argc, char **argv)
     else errx(1, "unknown workload");
     if (sched_getcpu() != (int)r.args[0]) errx(1, "CPU changed");
     publish(&r, page_size, ns(resolution), clock_pair, empty);
+#ifdef XHB_NODE
+    node_close(&r);
+#endif
     return 0;
 }

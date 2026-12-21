@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "scenario": "android.coexistence",
+  "pairing": "paired",
+  "max_attempts_per_slot": 1,
+  "order_seed": 20261221,
+  "blocks": [
+    {
+      "block_id": "round1",
+      "variant_order": [
+        "base-idle",
+        "base-memory",
+        "base-absent"
+      ]
+    }
+  ],
+  "variants": {
+    "base-absent": {
+      "target": "phone",
+      "artifact_set": "base",
+      "variant_conditions": {
+        "guest.mode": "absent"
+      }
+    },
+    "base-idle": {
+      "target": "phone",
+      "artifact_set": "base",
+      "variant_conditions": {
+        "guest.mode": "idle"
+      }
+    },
+    "base-memory": {
+      "target": "phone",
+      "artifact_set": "base",
+      "variant_conditions": {
+        "guest.mode": "memory"
+      }
+    }
+  },
+  "cases": [
+    {
+      "case_id": "android.primary.memory.first-touch",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 32768
+      }
+    }
+  ]
+}

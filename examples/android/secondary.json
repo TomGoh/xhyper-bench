@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "scenario": "android.secondary",
+  "pairing": "paired",
+  "max_attempts_per_slot": 1,
+  "order_seed": 20261221,
+  "blocks": [
+    {
+      "block_id": "round1",
+      "variant_order": [
+        "base-memory",
+        "base-idle"
+      ]
+    }
+  ],
+  "variants": {
+    "base-idle": {
+      "target": "phone",
+      "artifact_set": "base",
+      "variant_conditions": {
+        "host.mode": "idle"
+      }
+    },
+    "base-memory": {
+      "target": "phone",
+      "artifact_set": "base",
+      "variant_conditions": {
+        "host.mode": "memory"
+      }
+    }
+  },
+  "cases": [
+    {
+      "case_id": "android.guest.memory.first-touch",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 32768
+      }
+    }
+  ]
+}

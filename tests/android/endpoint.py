@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Offline test transport. Replace only device queries and boot IDs, use the real native node."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parent
+state = json.loads((root/"phone.json").read_text())
+guest = sys.argv[1] == "guest"
+if guest:
+    script = sys.argv[-1]
+else:
+    assert sys.argv[1:-1] == ["-s", "private-fixture", "shell", "-T"]
+    script = shlex.split(sys.argv[-1])[4]
+record = json.loads((root/"launch.json").read_text())
+parts = record["components"]
+boot = record["guest"]["boot_id"] if guest else record["host_boot_id"]
+if "exec " in script:
+    args = shlex.split(script.split("exec ")[1])
+    assert args[0] == "/fixture/node"
+    binary = root/"node"
+    assert hashlib.sha256(binary.read_bytes()).hexdigest() in script
+    with (root/"starts").open("a") as log:
+        print(args[1:], file=log)
+    with subprocess.Popen([binary, *args[1:]], stdout=subprocess.PIPE, bufsize=0) as proc:
+        hello = proc.stdout.readline().decode().split()
+        hello[2] = boot
+        if state.get("stale"):
+            hello[1] = "old"
+        print(*hello, flush=True)
+        while data := proc.stdout.read(65536):
+            sys.stdout.buffer.write(data)
+            sys.stdout.flush()
+        sys.exit(proc.wait())
+elif "echo gone" in script:
+    if state.get("lost"):
+        sys.exit(1)
+    pid = script.split("test ! -d /proc/")[1].split(";")[0]
+    assert not Path("/proc", pid).exists()
+    print(boot, "gone", sep="\n")
+elif "MemAvailable" in script:
+    print("Mlocked: 3456")
+elif "MemTotal" in script:
+    print(boot, parts["guest_notes" if guest else "kernel_notes"], "0-3" if guest else "0-7",
+          1900000 if guest else 7400000, 4096, parts["guest_probe" if guest else "host_probe"], sep="\n")
+    if not guest:
+        print(state.get("serial","test-unit"), "ums9632_d52", "build", state.get("boot",parts["boot"]),sep="\n")
+        if record.get("guest"):
+            print("VM 123 5678", parts["crosvm"], state.get("cpus",4),sep="\n")
+else:
+    raise ValueError("unknown query")

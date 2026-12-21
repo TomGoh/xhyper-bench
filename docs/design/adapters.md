@@ -1,5 +1,7 @@
 # PD2508 与 QEMU 平台适配器
 
+[Android 实机后端](../android.md)采用下述分阶段协议，首批支持外部管理生命周期的双端探针。
+
 PD2508 通过 Android 管理入口操作桌面 Guest。QEMU 在 XHyper 引导的 Primary Linux 内运行用户态测试，使用 Secondary Linux 评价虚拟化生命周期和 Guest 对 Primary 的干扰。两条路径共用计划、操作、证据和统计机制。[Primary 实验](../qemu-xhyper-baseline.md) · [执行协议](execution.md)
 
 ## 适配器边界

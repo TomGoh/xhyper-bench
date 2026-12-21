@@ -27,3 +27,11 @@ void ipc_run(struct run *r);
 void timer_run(struct run *r);
 void vm_run(struct run *r, size_t page_size);
 void sha256_run(struct run *r);
+
+#ifdef XHB_NODE
+void node_open(int *argc, char ***argv);
+void node_close(const struct run *r);
+void window_start(unsigned i, unsigned field, uint64_t start);
+#else
+#define window_start(i, field, start) ((void)0)
+#endif

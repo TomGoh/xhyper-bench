@@ -4,7 +4,9 @@
 
 xhyper-bench 用同一份实验计划测量一个或多个系统版本。计划声明哪些条件必须一致，后端在运行时回读目标、产物和配置，报告把每个差值关联到实际观测、尝试与原始证据。参考版本在生成报告时选择，同一次采集可以回答不同的比较问题。
 
-项目服务于两类实验。实机实验要比较麒麟 100 上 pKVM 和 XHyper 运行同配置 Guest 的表现；提交实验要在受控 QEMU 环境中比较多个 XHyper 构建，包括从 Primary Linux Host 启停 Secondary Guest 的路径。**已支持 Linux 本地进程和 QEMU AArch64 Primary VM 两种执行方式**。QEMU 默认在当前 Linux 机器运行，另可接入工作机池。PD2508 实机控制仍在设计中。冻结 ISO 可以作为某份实机清单的输入，其他实验可以绑定各自的产物。 [实机方案](docs/pd2508-baseline.md) · [QEMU 方案](docs/qemu-xhyper-baseline.md)
+项目为多种实机平台和 QEMU 建立可复现的性能基线，分别测量 XHyper、PrimaryVM 与 SecondaryVM。跨平台共享工作量和指标定义，先在相同平台和条件内比较版本与共存开销。完整目标覆盖计算、内存、图形、存储、网络、调度、虚拟化接口和生命周期。各平台的实际覆盖见[负载目录](docs/workload-catalog.md)。
+
+已有 Linux 本地进程和 QEMU AArch64 执行路径。实验性的 [Android 后端](docs/android.md)支持离线规划、D52 配置、双向内存测量协议及三版内核与三种运行状态的交叉实验。已用本机双进程验证，实机兼容性待核对。PD2508 的控制仍在设计中。[PD2508 方案](docs/pd2508-baseline.md) · [QEMU 方案](docs/qemu-xhyper-baseline.md)
 
 ## 测量 Primary VM
 

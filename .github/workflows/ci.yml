@@ -44,3 +44,10 @@ jobs:
             .venv/bin/xhyper-bench --plugin builtin:qemu plan "examples/qemu/$plan.json" \
               --inventory examples/qemu/inventory.example.json --out "$RUNNER_TEMP/$plan.json"
           done
+
+      - name: Validate Android plans without a device
+        run: |
+          for plan in host-only coexistence secondary kernel-matrix; do
+            .venv/bin/xhyper-bench --plugin builtin:android plan "examples/android/$plan.json" \
+              --inventory examples/android/inventory.example.json --out "$RUNNER_TEMP/android-$plan.json"
+          done

@@ -1,0 +1,103 @@
+{
+  "targets": {
+    "phone": {
+      "stable_id": "illustration-only",
+      "platform": "ums9632",
+      "os": "android",
+      "roles": {
+        "host": {
+          "os": "android",
+          "model": "d52",
+          "platform_family": "ums9632",
+          "capabilities": [
+            "memory-probe",
+            "cpu-probe",
+            "memory-progress"
+          ]
+        },
+        "guest": {
+          "os": "openharmony",
+          "capabilities": [
+            "memory-probe",
+            "cpu-probe",
+            "memory-progress"
+          ]
+        }
+      }
+    }
+  },
+  "artifact_sets": {
+    "base": {
+      "sha256": "69b7537d587735e3b7a33a7db3838882f9fefa5f52b4c276d842db75ff40f3b6",
+      "components": {
+        "xhyper": "88c6748d107157a0400a5a5fa528bb8727f777b8c63a2288c00a5fa7992faf13",
+        "manager": "b30d84eb9a4f56f4b51c412caab5bb415f9ccba94df8f5d35ae94e1293e50446",
+        "config": "743b2ee0411246b71f53bd86bb751e9d5d152fda21828602f833a135e296f0df",
+        "toolchain": "f110a7f0fd2645aa58a46e3e13ad42afff056404c623c599e640d770a753569e",
+        "system": "bf8f429ea14af3f7bf76a96b37210037434eba662ad2426e87a13c8b1ed18f3d",
+        "host_probe": "aba0cd847e8ddd871296d88c931a36192775aed788dfd608cc1d7e2ebbbddbdb",
+        "kernel": "f8e67f32c4492d57489d66c68beb9a35fa6df37c963afea6dbb2daaa9d14c3a4",
+        "boot": "f5a5686d6be543cb795a8756495e3b1d475f06ffc70ce6961cf59a4b01bea5e8",
+        "kernel_notes": "639bdcab07ea8d712de3e986fd6b0974931961355a4103aa08cd8fdf4e038c0a",
+        "guest": "56102ef4ff8c1bd17a3e82562d594ff28ee56025c659e24cec4ddebb0f16210f",
+        "guest_probe": "975732423354fcca145a91966cbef7c1b698470649c984b479d4e9d73be56360",
+        "guest_notes": "e6022ca8dcdb3d4761b2a3da3b9bdd33956aa1873792bf857313e39aa99c24cc",
+        "vm_config": "9d223888151b94cd48979a6dae5d49534529dbdc3d4862003ce7073975fa1dff",
+        "crosvm": "585edae8cd184b112c60ec3862baf4cdbbb68d129808567754e06e4d173efdde",
+        "host_hash_tool": "3b8eb29a863885d8758eced1a2b5121902e4f646a1e0db469fa9529ac20fa1ec",
+        "guest_hash_tool": "abef4d005994ae7c7e55c3b649168c2ded6ef71d606f9a3866fab59dc6760666"
+      },
+      "commits": {
+        "kernel": "013a0da9fa16392f98ef02f13845eac407ad77cc"
+      }
+    },
+    "previous": {
+      "sha256": "3e2f8f6a9d8eaf9d3a67e8f5ea3bdd9a205f1bf93ddd36f3b60b88f08f1da7b3",
+      "components": {
+        "xhyper": "88c6748d107157a0400a5a5fa528bb8727f777b8c63a2288c00a5fa7992faf13",
+        "manager": "b30d84eb9a4f56f4b51c412caab5bb415f9ccba94df8f5d35ae94e1293e50446",
+        "config": "743b2ee0411246b71f53bd86bb751e9d5d152fda21828602f833a135e296f0df",
+        "toolchain": "f110a7f0fd2645aa58a46e3e13ad42afff056404c623c599e640d770a753569e",
+        "system": "bf8f429ea14af3f7bf76a96b37210037434eba662ad2426e87a13c8b1ed18f3d",
+        "host_probe": "aba0cd847e8ddd871296d88c931a36192775aed788dfd608cc1d7e2ebbbddbdb",
+        "kernel": "fc07de3f03e935c3566a84419d84876714e360cf99fa79d55c442414b72dedfe",
+        "boot": "682ddd30c45de1aff9bedef7968a20752ba5ee0ab47b594ac700a6bdc6cd3dad",
+        "kernel_notes": "cc88e89882a48eb4ca5da3705918b8b005bf0ed55d5e73a25e20b28ce0cdabd2",
+        "guest": "56102ef4ff8c1bd17a3e82562d594ff28ee56025c659e24cec4ddebb0f16210f",
+        "guest_probe": "975732423354fcca145a91966cbef7c1b698470649c984b479d4e9d73be56360",
+        "guest_notes": "e6022ca8dcdb3d4761b2a3da3b9bdd33956aa1873792bf857313e39aa99c24cc",
+        "vm_config": "9d223888151b94cd48979a6dae5d49534529dbdc3d4862003ce7073975fa1dff",
+        "crosvm": "585edae8cd184b112c60ec3862baf4cdbbb68d129808567754e06e4d173efdde",
+        "host_hash_tool": "3b8eb29a863885d8758eced1a2b5121902e4f646a1e0db469fa9529ac20fa1ec",
+        "guest_hash_tool": "abef4d005994ae7c7e55c3b649168c2ded6ef71d606f9a3866fab59dc6760666"
+      },
+      "commits": {
+        "kernel": "629c1e5cf89333883781dba26a28adabc616efaa"
+      }
+    },
+    "next": {
+      "sha256": "8b84b57b19e1de6d1e27546b26d8d7f57a4c8b41212ad76f715a0e80d7633c13",
+      "components": {
+        "xhyper": "88c6748d107157a0400a5a5fa528bb8727f777b8c63a2288c00a5fa7992faf13",
+        "manager": "b30d84eb9a4f56f4b51c412caab5bb415f9ccba94df8f5d35ae94e1293e50446",
+        "config": "743b2ee0411246b71f53bd86bb751e9d5d152fda21828602f833a135e296f0df",
+        "toolchain": "f110a7f0fd2645aa58a46e3e13ad42afff056404c623c599e640d770a753569e",
+        "system": "bf8f429ea14af3f7bf76a96b37210037434eba662ad2426e87a13c8b1ed18f3d",
+        "host_probe": "aba0cd847e8ddd871296d88c931a36192775aed788dfd608cc1d7e2ebbbddbdb",
+        "kernel": "8595811e37a720598a4ffb23b43adbac6328748470e574a84fb426fd6004b032",
+        "boot": "44ae7179e57ac890fe752cd09d86d07febb80be3f949b3bffa5bb36dfec84f87",
+        "kernel_notes": "5f99c192bd70c7ac5999a9782725f21f8e942c6603cd7e926be7dee905d6cf2f",
+        "guest": "56102ef4ff8c1bd17a3e82562d594ff28ee56025c659e24cec4ddebb0f16210f",
+        "guest_probe": "975732423354fcca145a91966cbef7c1b698470649c984b479d4e9d73be56360",
+        "guest_notes": "e6022ca8dcdb3d4761b2a3da3b9bdd33956aa1873792bf857313e39aa99c24cc",
+        "vm_config": "9d223888151b94cd48979a6dae5d49534529dbdc3d4862003ce7073975fa1dff",
+        "crosvm": "585edae8cd184b112c60ec3862baf4cdbbb68d129808567754e06e4d173efdde",
+        "host_hash_tool": "3b8eb29a863885d8758eced1a2b5121902e4f646a1e0db469fa9529ac20fa1ec",
+        "guest_hash_tool": "abef4d005994ae7c7e55c3b649168c2ded6ef71d606f9a3866fab59dc6760666"
+      },
+      "commits": {
+        "kernel": "76000cb2df5b626ee16eb52de2c12caf2da4cd01"
+      }
+    }
+  }
+}

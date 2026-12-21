@@ -14,6 +14,7 @@ Python 包按阶段交接三种数据：规划阶段交付冻结的计划字典�
 | [计划与 Profile](../docs/modules/planning.md) | `planning` 的公开入口及 registry、schema、scenario、cases、inventory、profiles、slots、resolver、validation、frozen。描述从哪里读入，如何绑定目标，怎样得到最终配置和顺序？ |
 | [执行引擎](../docs/modules/engine.md) | `engine` 的公开入口及 controller、store、scheduler、sessions、attempts、operations、stages、stage_evidence、receipts、evidence。哪一步取得资源、发出请求、保存证据和解除占用？ |
 | [本地接收端](../docs/modules/local.md) | `local` 的公开入口及 `__main__`、adapter、presets、protocol、supervisor、worker。哪个进程拥有观察窗口、进程组和最终回执？ |
+| [Android 实机](../docs/android.md) | android、workloads.coexistence 和可选原生节点。如何核对身份、测量双向共存、证明正式样本重叠与复算版本交互？ |
 | [QEMU 平台](../docs/modules/qemu.md) | [工作机与串口](../docs/modules/qemu-worker.md)、[环境核验](../docs/modules/environment.md)、[可选池派发](../docs/modules/qemu-pool.md)。如何核实执行的程序、产物和隔离条件？ |
 | [用户态微基准](../docs/modules/linux-probes.md) | `workloads` 编排 Primary Linux 探针与[现成工具](../docs/modules/benchmark-tools.md)，核验实际工作量和结果。 |
 | [快照与证据导出](../docs/modules/export.md) | `export` 的公开入口及 format、links、reader、writer、publication。如何从账本修订得到可校验的文件集合？ |

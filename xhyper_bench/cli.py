@@ -23,11 +23,13 @@ def _arguments(argv):
     parser.add_argument("--state-root", type=Path, default=Path(".xhyper-bench"),
                         help="shared controller ledger and receiver directory")
     def plugin(name):
+        if name == "builtin:android":
+            return Path(__file__).with_name("android") / "plugin.py"
         if name == "builtin:qemu":
             return Path(__file__).with_name("qemu") / "plugin.py"
         return Path(name)
     parser.add_argument("--plugin", type=plugin, action="append", default=[],
-                        help="trusted Python extension file or builtin:qemu (repeatable)")
+                        help="trusted Python extension file or builtin:qemu or builtin:android (repeatable)")
     parser.add_argument("--strict-plugins", action="store_true",
                         help="refuse to run or resume when plugin file bytes differ from frozen plan")
     sub = parser.add_subparsers(dest="command", required=True)

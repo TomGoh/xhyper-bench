@@ -33,7 +33,9 @@ void sha256_run(struct run *r)
         if (!child) {
             if (dup2(input, STDIN_FILENO) < 0 || dup2(output[1], STDOUT_FILENO) < 0)
                 _exit(126);
-#ifdef XHB_NATIVE_SHA256
+#if defined(XHB_NODE) && defined(__ANDROID__)
+            execl("/system/bin/sha256sum", "sha256sum", (char *)NULL);
+#elif defined(XHB_NATIVE_SHA256)
             execl("/usr/bin/sha256sum", "sha256sum", (char *)NULL);
 #else
             execl("/bin/busybox", "busybox", "sha256sum", (char *)NULL);
@@ -54,6 +56,7 @@ void sha256_run(struct run *r)
             errx(1, "SHA-256 tool failed, short read or wrong digest");
         if (i >= r->args[1]) {
             r->samples[i - r->args[1]][0] = elapsed;
+            window_start(i - r->args[1], 0, start);
             r->samples[i - r->args[1]][1] = timeval_ns(usage.ru_utime) + timeval_ns(usage.ru_stime);
         }
     }

@@ -1,0 +1,124 @@
+{
+  "schema_version": 1,
+  "scenario": "android.kernel-matrix",
+  "pairing": "paired",
+  "max_attempts_per_slot": 1,
+  "order_seed": 20261221,
+  "blocks": [
+    {
+      "block_id": "round1",
+      "variant_order": [
+        "next-idle",
+        "base-memory",
+        "next-absent",
+        "next-memory",
+        "previous-idle",
+        "previous-absent",
+        "previous-memory",
+        "base-idle",
+        "base-absent"
+      ]
+    }
+  ],
+  "variants": {
+    "base-absent": {
+      "target": "phone",
+      "artifact_set": "base",
+      "variant_conditions": {
+        "host.kernel": "f8e67f32c4492d57489d66c68beb9a35fa6df37c963afea6dbb2daaa9d14c3a4",
+        "host.boot": "f5a5686d6be543cb795a8756495e3b1d475f06ffc70ce6961cf59a4b01bea5e8",
+        "host.kernel_notes": "639bdcab07ea8d712de3e986fd6b0974931961355a4103aa08cd8fdf4e038c0a",
+        "guest.mode": "absent"
+      }
+    },
+    "base-idle": {
+      "target": "phone",
+      "artifact_set": "base",
+      "variant_conditions": {
+        "host.kernel": "f8e67f32c4492d57489d66c68beb9a35fa6df37c963afea6dbb2daaa9d14c3a4",
+        "host.boot": "f5a5686d6be543cb795a8756495e3b1d475f06ffc70ce6961cf59a4b01bea5e8",
+        "host.kernel_notes": "639bdcab07ea8d712de3e986fd6b0974931961355a4103aa08cd8fdf4e038c0a",
+        "guest.mode": "idle"
+      }
+    },
+    "base-memory": {
+      "target": "phone",
+      "artifact_set": "base",
+      "variant_conditions": {
+        "host.kernel": "f8e67f32c4492d57489d66c68beb9a35fa6df37c963afea6dbb2daaa9d14c3a4",
+        "host.boot": "f5a5686d6be543cb795a8756495e3b1d475f06ffc70ce6961cf59a4b01bea5e8",
+        "host.kernel_notes": "639bdcab07ea8d712de3e986fd6b0974931961355a4103aa08cd8fdf4e038c0a",
+        "guest.mode": "memory"
+      }
+    },
+    "previous-absent": {
+      "target": "phone",
+      "artifact_set": "previous",
+      "variant_conditions": {
+        "host.kernel": "fc07de3f03e935c3566a84419d84876714e360cf99fa79d55c442414b72dedfe",
+        "host.boot": "682ddd30c45de1aff9bedef7968a20752ba5ee0ab47b594ac700a6bdc6cd3dad",
+        "host.kernel_notes": "cc88e89882a48eb4ca5da3705918b8b005bf0ed55d5e73a25e20b28ce0cdabd2",
+        "guest.mode": "absent"
+      }
+    },
+    "previous-idle": {
+      "target": "phone",
+      "artifact_set": "previous",
+      "variant_conditions": {
+        "host.kernel": "fc07de3f03e935c3566a84419d84876714e360cf99fa79d55c442414b72dedfe",
+        "host.boot": "682ddd30c45de1aff9bedef7968a20752ba5ee0ab47b594ac700a6bdc6cd3dad",
+        "host.kernel_notes": "cc88e89882a48eb4ca5da3705918b8b005bf0ed55d5e73a25e20b28ce0cdabd2",
+        "guest.mode": "idle"
+      }
+    },
+    "previous-memory": {
+      "target": "phone",
+      "artifact_set": "previous",
+      "variant_conditions": {
+        "host.kernel": "fc07de3f03e935c3566a84419d84876714e360cf99fa79d55c442414b72dedfe",
+        "host.boot": "682ddd30c45de1aff9bedef7968a20752ba5ee0ab47b594ac700a6bdc6cd3dad",
+        "host.kernel_notes": "cc88e89882a48eb4ca5da3705918b8b005bf0ed55d5e73a25e20b28ce0cdabd2",
+        "guest.mode": "memory"
+      }
+    },
+    "next-absent": {
+      "target": "phone",
+      "artifact_set": "next",
+      "variant_conditions": {
+        "host.kernel": "8595811e37a720598a4ffb23b43adbac6328748470e574a84fb426fd6004b032",
+        "host.boot": "44ae7179e57ac890fe752cd09d86d07febb80be3f949b3bffa5bb36dfec84f87",
+        "host.kernel_notes": "5f99c192bd70c7ac5999a9782725f21f8e942c6603cd7e926be7dee905d6cf2f",
+        "guest.mode": "absent"
+      }
+    },
+    "next-idle": {
+      "target": "phone",
+      "artifact_set": "next",
+      "variant_conditions": {
+        "host.kernel": "8595811e37a720598a4ffb23b43adbac6328748470e574a84fb426fd6004b032",
+        "host.boot": "44ae7179e57ac890fe752cd09d86d07febb80be3f949b3bffa5bb36dfec84f87",
+        "host.kernel_notes": "5f99c192bd70c7ac5999a9782725f21f8e942c6603cd7e926be7dee905d6cf2f",
+        "guest.mode": "idle"
+      }
+    },
+    "next-memory": {
+      "target": "phone",
+      "artifact_set": "next",
+      "variant_conditions": {
+        "host.kernel": "8595811e37a720598a4ffb23b43adbac6328748470e574a84fb426fd6004b032",
+        "host.boot": "44ae7179e57ac890fe752cd09d86d07febb80be3f949b3bffa5bb36dfec84f87",
+        "host.kernel_notes": "5f99c192bd70c7ac5999a9782725f21f8e942c6603cd7e926be7dee905d6cf2f",
+        "guest.mode": "memory"
+      }
+    }
+  },
+  "cases": [
+    {
+      "case_id": "android.primary.memory.first-touch",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 32768
+      }
+    }
+  ]
+}

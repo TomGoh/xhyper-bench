@@ -22,6 +22,9 @@ static void mapping(struct run *r, size_t bytes, size_t page_size)
             sample[0] = touched - mapped;
             sample[1] = mapped - begin;
             sample[2] = unmapped - verified;
+            window_start(i - warmup, 0, mapped);
+            window_start(i - warmup, 1, begin);
+            window_start(i - warmup, 2, verified);
         }
     }
 }
@@ -78,7 +81,10 @@ void memory_run(struct run *r, size_t page_size)
         for (size_t j = 0; j < accesses; j++) cursor = chain[cursor];
         uint64_t elapsed = now_ns() - start;
         if (cursor) errx(1, "walk did not reach origin");
-        if (i >= r->args[1]) r->samples[i - r->args[1]][0] = elapsed;
+        if (i >= r->args[1]) {
+            r->samples[i - r->args[1]][0] = elapsed;
+            window_start(i - r->args[1], 0, start);
+        }
     }
     CHECK(munmap(next, bytes));
 }
