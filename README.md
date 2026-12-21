@@ -39,7 +39,7 @@ uv sync --locked
 uv run --locked python -B -W error -m unittest discover -s tests
 ```
 
-[GitHub Actions](.github/workflows/ci.yml) 在每次推送和拉取请求更新时运行，也可以手动触发。工作流在 Ubuntu 上分别使用 Python 3.10 和 3.14 安装项目，从源码目录外检查命令行入口并运行全量测试。测试使用本地示例和临时文件，无需连接 QEMU 工作机或实机。
+[GitHub Actions](.github/workflows/ci.yml) 在每次推送和拉取请求更新时运行，也可以手动触发。工作流在 Ubuntu 上分别使用 Python 3.10 和 3.14 安装项目，从源码目录外检查命令行入口并运行全量测试。两种 Python 环境都会冻结 Android 与 QEMU 示例，并用[本机双进程测试](tests/android/ci_matrix.py)验证已安装的命令行、三版九格、反向干扰、时钟校准和结果复算。独立任务交叉编译 Android 与 Linux ARM64 节点、专用串口转发程序，并检查目标架构和节点静态链接。测试使用合成设备身份，不连接手机或 QEMU 工作机，不部署镜像，也不以共享运行器的性能数值作为回归阈值。
 
 本地 A/A 示例把 `reference` 和 `repeat` 绑定到同一目标、同一产物和同一用例，第二轮交换顺序。指标 `payload.bytes` 取自已知字节串的长度，预期四次都是 **21 B**。准备阶段另外写入并读回一个探测文件，为 `host.io_smoke` 条件提供证据。 [作者计划](examples/local/plan.json) · [本地清单](examples/local/inventory.json) · [插件实现](examples/local/plugin.py)
 

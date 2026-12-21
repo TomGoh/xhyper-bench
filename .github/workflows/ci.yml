@@ -51,3 +51,48 @@ jobs:
             .venv/bin/xhyper-bench --plugin builtin:android plan "examples/android/$plan.json" \
               --inventory examples/android/inventory.example.json --out "$RUNNER_TEMP/android-$plan.json"
           done
+
+      - name: Replay D52 kernel matrix and reverse interference with local nodes
+        working-directory: ${{ runner.temp }}
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH"
+          python -B -W error "$GITHUB_WORKSPACE/tests/android/ci_matrix.py"
+
+  arm64:
+    name: Android and Linux / ARM64 probes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NDK_VERSION: "27.2.12479018"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare cross compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          if [[ ! -x "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION"
+          fi
+
+      - name: Build both nodes and the dedicated serial relay
+        run: |
+          cc="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+          make -C probes/linux xhb-node CC="$cc"
+          mv probes/linux/xhb-node "$RUNNER_TEMP/node-android"
+          make -C probes/linux xhb-node CC=aarch64-linux-gnu-gcc
+          mv probes/linux/xhb-node "$RUNNER_TEMP/node-guest"
+          "$cc" -Wall -Wextra -Werror -O2 probes/serial-guest/relay.c -o "$RUNNER_TEMP/relay"
+          sh -n probes/serial-guest/init
+          test -x probes/serial-guest/init
+          for file in node-android node-guest relay; do
+            readelf -h "$RUNNER_TEMP/$file" | grep -E 'Machine:.*AArch64'
+            readelf -l "$RUNNER_TEMP/$file" > "$RUNNER_TEMP/$file.headers"
+            if [[ "$file" != relay ]] && grep -q INTERP "$RUNNER_TEMP/$file.headers"; then
+              echo "::error::$file must be statically linked"
+              exit 1
+            fi
+            sha256sum "$RUNNER_TEMP/$file"
+          done
