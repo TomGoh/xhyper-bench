@@ -91,3 +91,11 @@ xhyper-bench suite analyze export > details.json
 [附加工具输入](../tools/benchmarks/resident.lock) 与 [其他锁定源码](../tools/benchmarks/additional.lock) 不含二进制。fio 使用 psync、深度 1、8 MiB、4 KiB 和末尾同步。无系统共享内存的 Android 需启用上游 --disable-shm，选择单线程作业，两侧使用同一构建。fs_mark 逐次同步 32 个 4 KiB 文件。iperf3 为两秒单流 TCP，每秒 16000000 比特。netperf 测量 2048 对 64 字节请求响应，必须给 netserver 链接 [地址约束](../tools/benchmarks/netserver_pair.c)，使用 -Wl,--wrap=bind,--wrap=accept 并将该产物命名为 netserver-pair。常规 netserver 的数据端口可能监听全部地址，不能直接替换。所需摘要分别为 tool_netperf 与 tool_netserver_pair。CoreMark 使用固定 2K 工作集、自动校准、至少 10 秒和参考校验，仅在内部诊断中按原运行规则解释。
 
 glmark2 仅适用已授权的 Linux 图形会话。需具备受信的 glmark2 可执行文件、同目录 glmark2-data 及其 SHA256SUMS 清单，组件为 tool_glmark2 与 gl_assets。若工作机只具备两个场景的原始输出，可执行 `xhyper-bench suite check-gl validation.log measurement.log` 复核，结果仅代表本机输出。两个场景是 build:duration=1:use-vbo=true 与 shading:duration=1:shading=gouraud，使用 --off-screen --size 640x360 --frame-end finish，验证组另加 --validate。保留驱动和渲染器警告。V10 自带 FFmpeg 使用 tool_ffmpeg。单独的渲染探针在两侧都命名为 render，分别校验 tool_render_host 和 tool_render_guest。
+
+### 响应线程与施压核心
+
+`suite compose wake-placement` 为两侧分别生成一个固定请求线程和响应线程的实验。先独立执行 2048 个 futex 往返，再让另一端每次复制 4096 MiB，循环复用 16 MiB 工作集。顺序为响应核、同簇邻核、同簇邻核、响应核，最后释放并复测。指定 across 时，Android 请求者与响应者固定在 2、5，复制在 5、6 之间切换。反向固定在 5、2，复制在 2、1 之间切换。投放完成后仍要查看 vCPU 的实际宿主核和迁核记录。
+
+所有事件的 median、p99 取完整正式序列。joint_count、joint_median、joint_p99 只取确定双端共同时间内完整的往返或定时唤醒。suite analyze 还为有进度证据的旧混合组重建 joint 分布。相邻时刻不构成完整交集，未验证的步骤不计数，P99 至少 500 个事件。应同时报告共同窗口时长、计数、前后独跑、主线程和响应线程各自的等待。整批内压力可能已经结束，整批分布与共同区间分布应分列。
+
+可用 `tools/benchmarks/build-resident.sh 输入缓存 新输出目录 aarch64` 从本机锁定源码构建附加程序。最后一个参数也可为 native。需要相应工具链、静态运行库、Autoconf、Automake 和标准构建工具。脚本只验证并使用本地缓存，不自动下载、安装或部署。每次按真实二进制摘要新建产物清单。具体编译器、配置与路径可能影响输出字节。

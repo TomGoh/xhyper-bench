@@ -10,6 +10,7 @@ FIELD = {
     "compute": ("compute", "primitives"),
     "scheduling": ("ipc", "activity", "wake"),
     "memory": ("occupancy", "walk", "lifecycle", "resident"),
+    "wake-placement": ("wake-peer",),
     "bracket": ("bracket", "bookend"),
     "concurrent": ("copy", "integer", "dependent"),
     "mixed": ("compute-memory", "storage-memory", "pulse", "futex-memory", "steady"),
@@ -160,6 +161,21 @@ def phases(slot):
         ops = {"ipc": ["pipe", "futex"], "activity": ["pipebusy", "futexbusy"], "wake": ["timer"]}
         for op in ops[name]:
             add(op, spec(front, op, cpu[other], 1000))
+    elif name == "wake-peer":
+        # Hold the two IPC participants fixed while moving the copy worker
+        # between the responder and its same-cluster neighbour, in ABBA order.
+        prepare()
+        responder = cpu[other]
+        cluster = (0, 1, 2) if responder < 4 else (4, 5, 6)
+        spare = next(c for c in reversed(cluster) if c not in (responder, cpu[front]))
+        request = spec(front, "futex", responder, 2048)
+        add("before", request)
+        for i, place in enumerate((responder, spare, spare, responder)):
+            load = dict(op="copy", a=4096, b=0, cpu=place)
+            add("paired-" + str(i), request, (other, load), sync=True, pause=0.25)
+        add("free-peer", spec(other, "release"))
+        add("recover", request, pause=0.5)
+        add("free", spec(front, "release"), observe=False)
     elif name == "tcp":
         add("tcp", spec("host", "network", 39721, 1), spec("guest", "network", 39721, 0))
     elif name == "io":

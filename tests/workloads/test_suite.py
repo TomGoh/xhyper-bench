@@ -177,3 +177,22 @@ class SuiteTests(unittest.TestCase):
         adapter.device = Mock(return_value=Mock())
         result = adapter.cleanup_and_restore({"slot": {}}, {"opening": {"host": {"until": 1e20}}}, {})
         self.assertEqual(result["cleanup_state"], "held_unknown")
+
+    def test_joint_events_never_inherit_the_whole_series(self):
+        from xhyper_bench.workloads.field import common
+
+        replies = dict(
+            host=dict(op="futex", ticks=list(range(100, 1101, 100)), events=[[50 + i, 0] for i in range(10)]),
+            guest=dict(op="copy", ticks=list(range(200, 701, 50))),
+        )
+        clocks = {r: dict(before=[[0, 0, 1]], after=[[2000, 2000, 2001]]) for r in replies}
+        record = dict(replies=replies, clocks=clocks)
+        scores = {r: dict(work=10, unit="units") for r in replies}
+        proof = common(replies, clocks, scores)
+        stats = evidence.joint_events(record, "host", proof)
+        self.assertLess(stats["n"], 10)
+        self.assertEqual(stats["n"], proof["roles"]["host"]["work"])
+        self.assertIsNone(stats["p99"])
+        proof["roles"]["host"]["complete_steps"] += 1
+        with self.assertRaises(ValueError):
+            evidence.joint_events(record, "host", proof)

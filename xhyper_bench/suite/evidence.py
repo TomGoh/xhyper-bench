@@ -1,6 +1,7 @@
 """Translate raw dual receipts into diagnostic observations, never substitute missing work."""
 
 from ..reporting.field import paired
+from ..reporting.replication import distribution
 from ..workloads.coexistence import _bounds
 from .catalog import phases
 from .runner import check_env
@@ -35,6 +36,10 @@ def metrics(slot):
             add("elapsed")
             if action["op"] in ("futex", "pipe", "timer", "pipebusy", "futexbusy"):
                 add("median")
+                if task["simultaneous"] and slot["case_id"].endswith(".wake-peer"):
+                    add("joint_count", "count", "neutral")
+                    add("joint_median")
+                    add("joint_p99")
                 if action["b"] >= 500:
                     add("p99")
             if task["simultaneous"]:
@@ -117,6 +122,23 @@ def bracket(values, scores, role):
     values[f"{role}.{i}.job-dual.retained"] = retained
 
 
+def joint_events(record, role, proof):
+    """Only complete, independently bounded events contribute to this distribution."""
+    ticks = {r: reply["ticks"] for r, reply in record["replies"].items()}
+    offsets = {r: _bounds(record["clocks"][r], t[0], t[-1]) for r, t in ticks.items()}
+    start = max(t[0] + offsets[r][1] for r, t in ticks.items())
+    stop = min(t[-1] + offsets[r][0] for r, t in ticks.items())
+    lo, hi = offsets[role]
+    seq = ticks[role]
+    rows = record["replies"][role]["events"]
+    selected = [
+        row for row, a, b in zip(rows, seq[:-1], seq[1:], strict=True) if a + lo >= start and b + hi <= stop
+    ]
+    if len(selected) != proof["roles"][role]["complete_steps"] or len(selected) < 2:
+        raise ValueError("unmatched event progress")
+    return dict(**distribution([r[0] for r in selected]), missed=sum(r[1] for r in selected))
+
+
 def decode(slot, raw):
     s = raw["session"]
     if (
@@ -160,6 +182,13 @@ def decode(slot, raw):
                 if reply.get("progress_version") != 2:
                     raise ValueError("no exchange boundaries")
                 result[key + "median"] = point["median_ns"] if ok else None
+                if proof and ok:
+                    point["joint"] = joint_events(record, role, proof)
+                if proof and slot["case_id"].endswith(".wake-peer"):
+                    joint = point.get("joint", {})
+                    result[key + "joint_count"] = joint.get("n")
+                    result[key + "joint_median"] = joint.get("median")
+                    result[key + "joint_p99"] = joint.get("p99")
                 if reply["b"] >= 500:
                     result[key + "p99"] = point["p99_ns"] if ok else None
             if proof:
