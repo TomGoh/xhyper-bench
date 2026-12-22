@@ -1,5 +1,7 @@
 # OpenHarmony Guest 测试手册
 
+[交互判定与导入](../android-evidence.md)规定四步和六步交互的证据、版本兼容和资源回收条件。
+
 [公共内存负载与证据复算](../memory-baseline.md)说明复制带宽、依赖访问延迟、页行为、冷启动排程和外部导入。 完整系统独立立组，系统入口与独立 Viewer 分开，逐项保留启动、显示、输入、内存及关机结果。
 
 2026-12-21 核对 · Guest Profile `guest.openharmony` v1 · 首个目标平台为[海信 D52](d52.md)

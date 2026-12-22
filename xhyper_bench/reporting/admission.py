@@ -11,7 +11,7 @@ from uuid import UUID
 
 from ..files import digest, encoded
 from ..workloads.coexistence import object_json
-from . import desktop
+from . import display_evidence, source_records
 
 SOURCES = {"offline_model", "diagnostic_kmod", "clean_boot"}
 RESIDUALS = ("residual_pin_pages", "residual_isolated_anon_pages",
@@ -37,7 +37,7 @@ def commit_matches(release, commit):
 def semantic_errors(row):
     """Field-level diagnostics. This check alone never authorizes a score."""
     errors = {}
-    if (row.get("schema") != 2 or row.get("interface_version") != "1.0.0"
+    if (row.get("schema") != 2 or row.get("interface_version") not in display_evidence.VERSIONS
             or row.get("source") not in SOURCES):
         errors["unsupported_contract"] = 2
     if not row.get("operation_id") or not row.get("case"):
@@ -244,6 +244,8 @@ def _fact(root, row, key):
 def _eligible(root, row, expected):
     if row["source"] != "clean_boot" or row.get("provenance") != "device_measured":
         return ["non_scoring_source"]
+    if row.get("interface_version") != "1.1.0":
+        return ["legacy_audit_only"]
     if not expected:
         return ["missing_independent_manifest"]
     if any(row.get(k) is not None and (not integer(row[k]) or row[k] & 0x3000)
@@ -254,7 +256,8 @@ def _eligible(root, row, expected):
         return ["wrong_frontend"]
     if not all(isinstance(row.get(k), str) and row[k] for k in ("batch_id", "round_id", "operation_id")):
         return ["missing_correlation"]
-    if str(UUID(row["boot_id"])) != row["boot_id"] or row["boot_id"] != row["boot_id_end"]:
+    if (not isinstance(row.get("boot_id"), str) or str(UUID(row["boot_id"])) != row["boot_id"]
+            or row["boot_id"] != row.get("boot_id_end")):
         return ["boot_identity"]
     if (not commit_matches(row["uname_release"], row["kernel"]) or row["kernel"] != expected["kernel"]
             or row["boot_sha256"] != expected["boot_sha256"] or not sha(row["boot_sha256"])
@@ -295,32 +298,8 @@ def _eligible(root, row, expected):
 
 
 def _display(root, fact, row, binding):
-    """Require an independent verdict over the same sequence and all original frame bytes."""
-    bundle = fact["bundle"]
-    judge = fact["judge"]
-    if (not sha(binding.get("desktop_judge_sha256"))
-            or binding["desktop_judge_sha256"] != digest(encoded(judge))
-            or judge["desktop_interaction_verdict"] != "CONFIRMED_NATURAL"
-            or judge["display_connection_verdict"] != "CONNECTED"
-            or judge["correlation_verdict"] != "OK" or judge["input_verdict"] != "OK"
-            or judge["frames_verdict"] != "NEW_VALID" or judge["surface_bound"] is not True
-            or judge["assisted"] is not False or judge["frame_count_valid_new"] < 5
-            or any(judge[k] != row[k] or bundle[k] != row[k] for k in
-                   ("operation_id", "round_id", "boot_id", "frontend_group", "provenance"))):
-        return False
-    if (bundle["instance"] != row["instance"] or desktop.check(bundle) != "CONFIRMED_NATURAL"
-            or bundle["components"]["crosvm_sha256"] != row["before"]["components"]["crosvm"]
-            or bundle["components"]["frontend_apk_sha256"] != row["before"]["components"]["frontend_apk"]):
-        return False
-    frames = bundle["frames"]
-    details = judge["frames_detail"]
-    return (len(frames) == len(details)
-            and all(d["frame_id"] == f["frame_id"] and d["pixel_metrics"]["sha256"] == f["sha256"]
-                    and d["own_new"] is True and not d["unchanged"] and not d["clock_only"]
-                    and d["pixel_metrics"]["non_black_ratio"] > 0
-                    for d, f in zip(details, frames))
-            and len({f["sha256"] for f in frames}) == len(frames)
-            and all(blob(root, f).startswith(b"\x89PNG\r\n\x1a\n") for f in frames))
+    """Natural display evidence only. Eligibility also requires the independent row checks."""
+    return display_evidence.inspect(root, row, binding, fact)["natural"]
 
 
 def path_evidence(root, row):
@@ -344,7 +323,7 @@ def path_evidence(root, row):
         return None
 
 
-def admit(rows, root, manifest=None):
+def admit(rows, root, manifest=None, *, audit_sources=True):
     """Separate rows, per-field exclusions and eligible values. No implicit zero filling."""
     expected = (manifest or {}).get("operations", [])
     ids = [r.get("operation_id") if isinstance(r.get("operation_id"), str) else None for r in rows]
@@ -392,6 +371,13 @@ def admit(rows, root, manifest=None):
         if "unproven_trigger" in problems or any(r != "non_scoring_source" for r in blocked):
             path = None
         metrics = {}
+        extra = {}
+        audit_plan = (manifest or {}).get("record_audit")
+        if audit_plan is not None or audit_sources and source_records.is_export(citations):
+            source = source_records.audit(root, row, (audit_plan or {}).get(ids[i]), citations)
+            extra["source_check"] = source
+            if source["errors"]:
+                blocked.append("source_mismatch")
         for field, unit in (("elapsed_ns", "ns"), ("cpu_ns", "ns"), ("touched_pages", "pages"),
                             ("boot_events_ok", "bool"), ("crosvm_exit_code", "exit_code"),
                             ("desktop_interaction_verdict", "verdict")):
@@ -401,9 +387,11 @@ def admit(rows, root, manifest=None):
             try:
                 fact = _fact(root, row, field)
                 if unit == "verdict":
+                    binding = (manifest or {}).get("bindings", {}).get(ids[i]) or {}
+                    assessment = display_evidence.inspect(root, row, binding, fact)
+                    extra["display"] = assessment
                     if (fact["unit"] != unit or "unsupported_desktop" in problems
-                            or row[field] != "CONFIRMED_NATURAL"
-                            or not _display(root, fact, row, manifest["bindings"][ids[i]])):
+                            or row[field] != "CONFIRMED_NATURAL" or not assessment["natural"]):
                         issue = "unverified_desktop"
                 elif fact["unit"] != unit or not (type(row[field]) is bool if unit == "bool" else integer(row[field])):
                     issue = "wrong_unit_or_value"
@@ -436,7 +424,14 @@ def admit(rows, root, manifest=None):
                 issue = "unbound_field"
             metrics[field] = dict(unit=unit, reason=issue, value=row[field] if not issue else None,
                                   eligible=not issue and not blocked)
-        decisions.append(dict(line=i+1, source=row.get("source"), operation_id=ids[i],
+        # A known resource failure contradicts a blanket cleanup assertion. Keep
+        # independently verified values for audit, withhold scores from this run.
+        if (row.get("resource_recovery_verdict", "CLEAN") != "CLEAN"
+                or extra.get("display", {}).get("recovery") in ("LOCKED_BY_UI", "RESIDUAL_LEAK")):
+            blocked.append("resource_not_recovered")
+            for metric in metrics.values():
+                metric["eligible"] = False
+        decisions.append(dict(**extra, line=i+1, source=row.get("source"), operation_id=ids[i],
                               reasons=blocked, metrics=metrics, errors=problems, references=citations,
                               outcome=row.get("operation_outcome"), claimed_tier=row.get("evidence_tier"), path=path))
     return decisions

@@ -86,7 +86,7 @@ class DesktopTests(unittest.TestCase):
                          crosvm_pid=5,crosvm_starttime_ticks=1),assistance_records=[],
                          components=dict(frontend_package=package),frontend_group="system_vmlauncher",
                          guest_processes=dict(exact_names=["com.ohos.launcher"]),
-                         display_binding=dict(display_service_registered=True,viewer_or_surface_attached=True,
+                         display_binding=dict(window_launch_state="COLD",display_service_registered=True,viewer_or_surface_attached=True,
                          surface_bound_to_instance=True,disconnected_text_seen=False,focused_window=package),
                          frames=[dict(frame_id=str(i),instance_id="i",new=True,roi_content_changed=True,
                                       host_monotonic_s=i*3,sf_frame_number=i,semantic_state=value)
@@ -102,6 +102,9 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(desktop.check(self.bundle),"CONFIRMED_NATURAL")
         self.assertEqual(desktop.check(dict(self.bundle,assistance_records=["wake"])),"CONFIRMED_ASSISTED")
         self.bundle["actions"][1]["input_source"]="guest_uinput_inject"
+        self.assertEqual(desktop.check(self.bundle),"MIXED_INPUT")
+        for action in self.bundle["actions"]:
+            action["input_source"] = "guest_uinput_inject"
         self.assertEqual(desktop.check(self.bundle),"CONFIRMED_GUEST_INJECT_ONLY")
 
     def test_negative_frames_and_commands(self):
@@ -137,10 +140,10 @@ class DesktopTests(unittest.TestCase):
                     unchanged=False, clock_only=False, pixel_metrics=dict(sha256=digest(data),non_black_ratio=1)))
             fact = dict(bundle=bundle, judge=judge)
             trusted = dict(desktop_judge_sha256=digest(encoded(judge)))
-            self.assertTrue(admission._display(root, fact, row, trusted))
+            # Embedded, unversioned producer claims have no raw document binding.
+            self.assertFalse(admission._display(root, fact, row, trusted))
             judge["assisted"] = True
             self.assertFalse(admission._display(root, fact, row, trusted))
             judge["assisted"] = False
             (root/"3.png").write_bytes(b"changed")
-            with self.assertRaises(ValueError):
-                admission._display(root, fact, row, trusted)
+            self.assertFalse(admission._display(root, fact, row, trusted))

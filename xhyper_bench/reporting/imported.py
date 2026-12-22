@@ -17,8 +17,8 @@ def _records(data):
     return rows
 
 
-def _decide(root, rows, manifest):
-    decisions = admission.admit(rows, root, manifest)
+def _decide(root, rows, manifest, *, audit_sources=True):
+    decisions = admission.admit(rows, root, manifest, audit_sources=audit_sources)
     groups = {}
     for record, decision in zip(rows, decisions):
         for name, metric in decision["metrics"].items():
@@ -45,6 +45,8 @@ def pack(records, manifest, source_root, destination):
         raise FileExistsError(destination)
     data = records.read_bytes()
     rows = _records(data)
+    raw_policy = manifest.read_bytes() if manifest else None
+    policy = object_json(raw_policy) if raw_policy is not None else None
     refs = {}
     with TemporaryDirectory(dir=destination.parent) as tmp:
         folder = Path(tmp) / "inputs"
@@ -54,14 +56,17 @@ def pack(records, manifest, source_root, destination):
             if not isinstance(evidence, dict):
                 evidence = {}
             items = [(ref, False) for ref in [row.get("evidence"), *evidence.values()]]
-            desktop = evidence.get("desktop_interaction_verdict")
-            if isinstance(desktop, dict):
+            items.extend((ref, True) for ref in (row.get("unverified_empty_artifacts") or {}).values())
+            binding = (policy or {}).get("bindings", {}).get(row.get("operation_id")) or {}
+            receipt = binding.get("desktop")
+            if isinstance(receipt, dict):
+                items.extend((receipt.get(k), True) for k in ("judge", "bundle", "legacy_verdict"))
+                items.extend((v, True) for v in (receipt.get("logs") or {}).values())
                 try:
-                    line, = admission.lines(source_root, desktop)
-                    frames = object_json(line)["bundle"]["frames"]
-                    items.extend((frame, True) for frame in frames)
+                    original = admission.blob(source_root, receipt["bundle"])
+                    items.extend((v, True) for v in object_json(original)["frames"])
                 except (ValueError, TypeError, KeyError, OSError):
-                    pass  # The missing event cannot authorize a desktop score.
+                    pass  # Preserve a rejection rather than invent missing evidence.
             for ref, binary in items:
                 if not isinstance(ref, dict):
                     continue
@@ -82,9 +87,13 @@ def pack(records, manifest, source_root, destination):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(blob)
                 refs[file] = digest(blob)
-        policy = object_json(manifest.read_bytes()) if manifest else None
         result = _decide(folder, rows, policy)
-        bundle = dict(schema=1, records=rows, manifest=policy, files=refs, result=result)
+        publish(Path(tmp)/"records.jsonl", data)
+        if raw_policy is not None:
+            publish(Path(tmp)/"manifest.json", raw_policy)
+        bundle = dict(schema=2, records_sha256=digest(data),
+                      manifest_sha256=digest(raw_policy) if raw_policy is not None else None,
+                      files=refs, result=result)
         publish(Path(tmp)/"index.json", encoded(bundle))
         publish(Path(tmp)/"index.sha256", digest(encoded(bundle)).encode())
         Path(tmp).rename(destination)
@@ -101,7 +110,16 @@ def replay(directory):
         path = root/name
         if path.resolve() != path.absolute() or not path.resolve().is_relative_to(root.resolve()) or digest(path.read_bytes()) != sha:
             raise ValueError("import evidence file changed")
-    result = _decide(root, doc["records"], doc["manifest"])
+    if doc["schema"] == 2:
+        rows = _records(admission.blob(directory, dict(file="records.jsonl", sha256=doc["records_sha256"])))
+        policy = None
+        if doc["manifest_sha256"] is not None:
+            policy = object_json(admission.blob(directory, dict(file="manifest.json", sha256=doc["manifest_sha256"])))
+    elif doc["schema"] == 1:
+        rows, policy = doc["records"], doc["manifest"]
+    else:
+        raise ValueError("unknown import schema")
+    result = _decide(root, rows, policy, audit_sources=doc['schema'] == 2)
     if encoded(result) != encoded(doc["result"]):
         raise ValueError("recomputed decisions differ")
     return result

@@ -111,7 +111,7 @@ def positive(root):
                cold_boot=True, runtime_load_verified=True, modules=[], taint=0, uptime_s=680, temperature_mc=32000)
     identity = dict(binding, operation_id="first", attempt_index=1, source="clean_boot",
                     provenance="device_measured", frontend_group="host_only")
-    row = dict(identity, schema=2, interface_version="1.0.0",scenario="android.host-only",
+    row = dict(identity, schema=2, interface_version="1.1.0",scenario="android.host-only",
                boot_id_end=binding["boot_id"], uname_release="Linux-g"+"a"*12, boot_load_seq=1,
                same_boot_retry=False, condition_sha256=digest(encoded(conditions)), evidence_map={})
     fields = dict(before=env, after=env, content_ok=True, cleanup_confirmed=True,
