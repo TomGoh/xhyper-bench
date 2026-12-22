@@ -48,7 +48,10 @@ static void mapping(struct run *r, size_t bytes, size_t page_size)
 }
 
 /* Build one cycle, inserting each new node after a seeded predecessor. */
-static void make_cycle(uint32_t *next, size_t bytes, unsigned stride, uint32_t seed)
+#ifndef XHB_FIELD
+static
+#endif
+void make_cycle(uint32_t *next, size_t bytes, unsigned stride, uint32_t seed)
 {
     const unsigned step = stride / sizeof(*next);
     next[0] = 0;

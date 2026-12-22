@@ -47,11 +47,17 @@ static void *responder(void *arg)
 {
     struct peer *p = arg;
     pin_cpu(p->cpu);
+#ifdef XHB_FIELD
+    ipc_usage(1,0);
+#endif
     send_token(p, p->reply[1], 1);
     for (unsigned n = 1; n <= p->rounds; n++) {
         receive(p, p->request[0], 2 * n);
         send_token(p, p->reply[1], 2 * n + 1);
     }
+#ifdef XHB_FIELD
+    ipc_usage(1,1);
+#endif
     return NULL;
 }
 

@@ -1,0 +1,182 @@
+{
+  "analysis_set": "diagnostic",
+  "blocks": [
+    {
+      "block_id": "suite1",
+      "variant_order": [
+        "installed"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "case_id": "installed.host.syscall",
+      "case_version": 1,
+      "parameters": {
+        "repetitions": 3
+      }
+    },
+    {
+      "case_id": "installed.host.process",
+      "case_version": 1,
+      "parameters": {
+        "repetitions": 3
+      }
+    },
+    {
+      "case_id": "installed.host.pipe",
+      "case_version": 1,
+      "parameters": {
+        "repetitions": 3
+      }
+    },
+    {
+      "case_id": "installed.host.context-switch",
+      "case_version": 1,
+      "parameters": {
+        "repetitions": 3
+      }
+    },
+    {
+      "case_id": "installed.host.cpu.integer",
+      "case_version": 1,
+      "parameters": {
+        "seconds": 5
+      }
+    },
+    {
+      "case_id": "installed.host.cpu.float",
+      "case_version": 1,
+      "parameters": {}
+    },
+    {
+      "case_id": "installed.host.memory.bandwidth",
+      "case_version": 1,
+      "parameters": {}
+    },
+    {
+      "case_id": "installed.host.memory.latency",
+      "case_version": 1,
+      "parameters": {
+        "repetitions": 3,
+        "size_kib": 16384,
+        "stride_bytes": 64
+      }
+    },
+    {
+      "case_id": "installed.host.scheduler.contention",
+      "case_version": 1,
+      "parameters": {
+        "groups": 1,
+        "loops": 100
+      }
+    },
+    {
+      "case_id": "installed.host.scheduler.wakeup",
+      "case_version": 1,
+      "parameters": {
+        "seconds": 12
+      }
+    },
+    {
+      "case_id": "installed.host.timer.latency",
+      "case_version": 1,
+      "parameters": {
+        "loops": 2000,
+        "period_us": 1000
+      }
+    },
+    {
+      "case_id": "installed.guest.syscall",
+      "case_version": 1,
+      "parameters": {
+        "repetitions": 3
+      }
+    },
+    {
+      "case_id": "installed.guest.process",
+      "case_version": 1,
+      "parameters": {
+        "repetitions": 3
+      }
+    },
+    {
+      "case_id": "installed.guest.pipe",
+      "case_version": 1,
+      "parameters": {
+        "repetitions": 3
+      }
+    },
+    {
+      "case_id": "installed.guest.context-switch",
+      "case_version": 1,
+      "parameters": {
+        "repetitions": 3
+      }
+    },
+    {
+      "case_id": "installed.guest.cpu.integer",
+      "case_version": 1,
+      "parameters": {
+        "seconds": 5
+      }
+    },
+    {
+      "case_id": "installed.guest.cpu.float",
+      "case_version": 1,
+      "parameters": {}
+    },
+    {
+      "case_id": "installed.guest.memory.bandwidth",
+      "case_version": 1,
+      "parameters": {}
+    },
+    {
+      "case_id": "installed.guest.memory.latency",
+      "case_version": 1,
+      "parameters": {
+        "repetitions": 3,
+        "size_kib": 16384,
+        "stride_bytes": 64
+      }
+    },
+    {
+      "case_id": "installed.guest.scheduler.contention",
+      "case_version": 1,
+      "parameters": {
+        "groups": 1,
+        "loops": 100
+      }
+    },
+    {
+      "case_id": "installed.guest.scheduler.wakeup",
+      "case_version": 1,
+      "parameters": {
+        "seconds": 12
+      }
+    },
+    {
+      "case_id": "installed.guest.timer.latency",
+      "case_version": 1,
+      "parameters": {
+        "loops": 2000,
+        "period_us": 1000
+      }
+    }
+  ],
+  "max_attempts_per_slot": 1,
+  "order_seed": 13,
+  "pairing": "paired",
+  "scenario": "android.installed-tools",
+  "schema_version": 1,
+  "variants": {
+    "installed": {
+      "artifact_set": "installed",
+      "target": "tablet",
+      "variant_conditions": {
+        "guest.mode": "resident",
+        "host.mode": "resident"
+      }
+    }
+  }
+}

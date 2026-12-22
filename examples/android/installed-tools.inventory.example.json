@@ -1,0 +1,93 @@
+{
+  "targets": {
+    "tablet": {
+      "stable_id": "example-tablet",
+      "platform": "pd2508",
+      "os": "android",
+      "roles": {
+        "host": {
+          "os": "android",
+          "model": "n80",
+          "platform_family": "pd2508",
+          "capabilities": [
+            "cpu-probe",
+            "memory-probe",
+            "memory-progress",
+            "suite-cyclictest",
+            "suite-dhry2reg",
+            "suite-hackbench",
+            "suite-lat_ctx",
+            "suite-lat_mem_rd",
+            "suite-lat_pipe",
+            "suite-lat_proc",
+            "suite-lat_syscall",
+            "suite-schbench",
+            "suite-stream",
+            "suite-whetstone-double"
+          ]
+        },
+        "guest": {
+          "os": "linux",
+          "model": "v10",
+          "capabilities": [
+            "cpu-probe",
+            "memory-probe",
+            "memory-progress",
+            "suite-cyclictest",
+            "suite-dhry2reg",
+            "suite-hackbench",
+            "suite-lat_ctx",
+            "suite-lat_mem_rd",
+            "suite-lat_pipe",
+            "suite-lat_proc",
+            "suite-lat_syscall",
+            "suite-schbench",
+            "suite-stream",
+            "suite-whetstone-double"
+          ]
+        }
+      }
+    }
+  },
+  "artifact_sets": {
+    "installed": {
+      "sha256": "5304303dd4af807884c887df342504b7092ed67c34937970e9593db882ed5070",
+      "components": {
+        "xhyper": "79580a17ebcd5a02837251de9a1a244d93aa0339fd7a63f427cebbb6c4bd5ead",
+        "manager": "b8882339eb84290c7b50c16cc420641d2f591640493923b2e0611f5ad7ee87ec",
+        "config": "618f1f52e8df277f79033fc88dfbe3e01b49f2d71e89c9b048df4ae7ed4d02dc",
+        "toolchain": "ef553b9bd9e7b2fbfa7eec7d5fbacc343b371553942f6de693bee1ad21c2d1aa",
+        "system": "3f536af7d19326aa6577aa4ffe9e5865604cda244894f36470a214bb148344c1",
+        "host_probe": "b9e3cee01d80be35e260a756e1c44380e5cb3bddac0689e5ec6938d2cbb56de9",
+        "guest": "8be06aa1557f32952805deab27033b8d0d11a11c17e5cfbfecdf14548f998736",
+        "guest_probe": "dd6e0d7940b6ccb75dd576c6938602b371c9dbb284b3ff8a1d4496f1e4930d29",
+        "guest_notes": "4b9264d8445a1378f337edc34ea79b4aae5359b8bd477b192cda5cda9cd80a0a",
+        "vm_config": "db70ed065bea1f46d0769ea05f0ea3abf68c2d8a903acea7984763aec75ede1e",
+        "crosvm": "021b5b81513efaecb45566542b27a0c5fcf12db86c66181bfc5e85e62f172fad",
+        "kernel": "a6b4dcf5bf2115284a36b38f328d1bb910e4235d30f43e84f72d4e7381fd1ad0",
+        "boot": "99e3b5af00c47eefe470770dc68cac426d3e7944323e8e62f8e195844006f3b2",
+        "kernel_notes": "d4a1d149e59a0a0465ed22714283eb7559a901edcc9c2f1edde16412557c7cc5",
+        "host_cmdline": "698b975d46298216df82dcbfaadec79a49786e7d16365994f4eed4959c0221bc",
+        "grub": "318054c5f3e018bcd0d3878a4002e0ba66a4e249ef925deb5a4648955f6d6c42",
+        "fat": "3a014b2193b8bc01e08e7c93ac3cb6fd33074cf7b850efcc8b73713b99968eed",
+        "guest_os": "4bbe07110eafecfb43e9c9ede3eb9b359a612da199238a2f6e00a6991c4a2eec",
+        "guest_cmdline": "1d14e871c6065959dc39dcb6cea045449df7e8167995d384992546f86f29ef74",
+        "vm_args": "e4b5daf37f880e83b38748127501c200869beea6ad1bc36844912bff23ffa500",
+        "vm_file": "79aaffc1fff0b0fcb6ef3baa195a87b7cdac1be257ba2d336bd4bfd79415912b",
+        "work_disk": "4a73495e79a8deb1481678dbc4a72046de3360241e54962de086843139c5e22e",
+        "vcpu_accounting": "1d4c3decedba18c97c36974c7069a6e99fbd749f180f334f7ed346cd132830a8",
+        "tool_cyclictest": "aa1edbe1d298bac5a0f3d8f902042171c33b516d69ee5700504f0ca030d9373f",
+        "tool_dhry2reg": "ec51033c45f5e642868007843a5ec68a31bbdece1637612b2638926a9d3e7651",
+        "tool_hackbench": "d08442834fe863b1723263269df4fd695488f15a346a337d7a7c5250a73a1af1",
+        "tool_lat_ctx": "8eccb939727ffbbf1bfe6074e672e44f4002e5e11b19c24246750bc776c79b73",
+        "tool_lat_mem_rd": "0f7a36a38a8c46e66f14f1c7e0d3d302f412c66f8c673c057e68548a6ae6e767",
+        "tool_lat_pipe": "fd0d43c490701232f7b403add10d95af5334da9f1638889429386c7ff74b33c4",
+        "tool_lat_proc": "7895d1060fe3db237aeb348acf17f0718ccd5544a718b19dce84618da17c8edf",
+        "tool_lat_syscall": "084f3f2cc6707a437fbe1d6d1a69c85ac08a4770af54c35abef3ff2ff601c275",
+        "tool_schbench": "6feb156bb88639e719d7fbb17aead5e58d31d62825166e25e6661eba6787fe9b",
+        "tool_stream": "bc89c547d2eeceafa9e4495f34866e98df2744d1b70387e98284012b52a85069",
+        "tool_whetstone_double": "0a5a45fbd4f83e02d23d36b0948480146974648aba9a99fe1d8eec9f2e9c2332"
+      }
+    }
+  }
+}

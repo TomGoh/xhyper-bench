@@ -47,3 +47,15 @@ void window_start(unsigned i, unsigned field, uint64_t start);
 #else
 #define window_start(i, field, start) ((void)0)
 #endif
+#ifdef XHB_FIELD
+int private_file(void);
+void field_io(void);
+void field_network(unsigned port, int server);
+void ipc_usage(int side, int done);
+void ipc_extra_begin(unsigned cpu,int active);
+void ipc_extra_end(int active);
+void count_begin(void);
+void count_end(void);
+int field_run(unsigned seconds);
+void make_cycle(uint32_t *next, size_t bytes, unsigned stride, uint32_t seed);
+#endif

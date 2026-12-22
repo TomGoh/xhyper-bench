@@ -96,6 +96,9 @@ static void publish(const struct run *r, long page_size, uint64_t resolution,
 
 int main(int argc, char **argv)
 {
+#ifdef XHB_FIELD
+    if (argc == 3 && !strcmp(argv[1], "--field")) return field_run(number(argv[2]));
+#endif
 #ifdef XHB_NODE
     node_batch(&argc, &argv);
     node_open(&argc, &argv);

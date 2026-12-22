@@ -339,6 +339,9 @@ def classify_observations(snapshot, directory=None):
     if any(s.get("adapter") == "android" for s in slots.values()):
         from ..android.replay import audit
         invalid = audit(snapshot, directory)
+    if any(s.get("adapter") == "installed" for s in slots.values()):
+        from ..resident_tools import audit as check_installed
+        invalid.update(check_installed(snapshot, directory))
     for row in snapshot["metrics"]:
         # Older exports may omit null bounds. New adapter receipts must supply them.
         validate_values(row["observation_kind"], row.get("value"), row.get("lower"), row.get("upper"),
