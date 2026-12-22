@@ -1,5 +1,6 @@
 #include "probe.h"
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 static void mapping(struct run *r, size_t bytes, size_t page_size)
@@ -10,9 +11,25 @@ static void mapping(struct run *r, size_t bytes, size_t page_size)
         uint64_t begin = now_ns();
         unsigned char *p = allocate(bytes);
         volatile unsigned char *pages = p;
+#ifdef XHB_NODE
+        int record = !is_case(r, "host.memory.mapping");
+        if (is_case(r, "host.memory.first-touch-base"))
+            CHECK(madvise(p, bytes, MADV_NOHUGEPAGE));
+        struct rusage left, right;
+        if (record) CHECK(getrusage(RUSAGE_THREAD, &left));
+#endif
         uint64_t mapped = now_ns();
         for (size_t j = 0; j < bytes; j += page_size) pages[j] = 0xa5;
         uint64_t touched = now_ns();
+#ifdef XHB_NODE
+        if (record) {
+            CHECK(getrusage(RUSAGE_THREAD, &right));
+            if (i >= warmup) {
+                r->faults[i-warmup][0] = right.ru_minflt - left.ru_minflt;
+                r->faults[i-warmup][1] = right.ru_majflt - left.ru_majflt;
+            }
+        }
+#endif
         for (size_t j = 0; j < bytes; j += page_size)
             if (pages[j] != 0xa5) errx(1, "touch check failed");
         uint64_t verified = now_ns();
@@ -194,6 +211,12 @@ void memory_run(struct run *r, size_t page_size)
     if (copy) return copy_bandwidth(r, bytes);
     if (pages) return page_work(r, bytes, page_size);
 #ifdef XHB_NODE
+    if (is_case(r, "host.memory.first-touch-base")) {
+        if (r->nargs != 4 || bytes % page_size || r->args[1] > 8 || r->args[2] > 64)
+            errx(1, "invalid base-page touch");
+        mapping(r, bytes, page_size);
+        return;
+    }
     if (is_case(r, "host.memory.mmap-batch")) {
         if (bytes % page_size) errx(1, "unaligned mapping");
         mmap_batch(r, bytes);

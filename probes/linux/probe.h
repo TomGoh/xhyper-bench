@@ -14,6 +14,7 @@ struct run {
     const char *sha256;
 #ifdef XHB_NODE
     uint64_t *durations;
+    uint64_t faults[MAX_SAMPLES][2];
 #endif
 };
 
@@ -31,6 +32,7 @@ void ipc_run(struct run *r);
 void timer_run(struct run *r);
 void vm_run(struct run *r, size_t page_size);
 void sha256_run(struct run *r);
+void integer_run(struct run *r);
 
 #ifdef XHB_NODE
 #ifdef XHB_PIN
@@ -38,6 +40,7 @@ void migrate_run(struct run *r, long page_size);
 void pin_run(struct run *r, long page_size);
 #endif
 void node_pinned(void);
+void node_batch(int *argc, char ***argv);
 void node_open(int *argc, char ***argv);
 void node_close(const struct run *r);
 void window_start(unsigned i, unsigned field, uint64_t start);

@@ -43,9 +43,24 @@ elif "echo gone" in script:
     pid = script.split("test ! -d /proc/")[1].split(";")[0]
     assert not Path("/proc", pid).exists()
     print(boot, "gone", sep="\n")
+elif "tr '\\000'" in script and "qcow2" in script:
+    print(state.get("cid",2050),6144,1,1)
+    print(parts["vm_args"],parts["vm_file"],state.get("disk","8:128 "+hashlib.sha256(b"example-path").hexdigest()),sep="\n")
+elif "getconf CLK_TCK" in script:
+    print("30.1 200.0",100,sep="\n")
+    for cpu in range(8):
+        print(cpu,100+cpu,200,cpu,cpu,0,time.monotonic_ns(),2,3,4,5,6,7,8,9,10)
+    print("30.2 200.1")
+elif "proc/pressure" in script:
+    print("mem MemTotal: 6000000")
+    if not guest:
+        print("vma Size: 6291456","vma Rss: 5000000","vma ShmemPmdMapped: 3500000",sep="\n")
 elif "CPU implementer" in script:
     for cpu in range(8):
-        print("core",cpu,"0x41","0xd05" if cpu<6 else "0xd41")
+        if "efi" in record:
+            print("core", cpu, "0x70", "0x862")
+        else:
+            print("core",cpu,"0x41","0xd05" if cpu<6 else "0xd41")
     print("cache 3 0-7")
 elif "Cpus_allowed_list" in script:
     for cpu in range(record["guest"]["vcpus"]):
@@ -58,8 +73,13 @@ elif "MemAvailable" in script:
 elif "MemTotal" in script:
     config = record["guest"]["configuration"] if guest else {}
     print(boot, parts["guest_notes" if guest else "kernel_notes"], "0-%d" % (config["vcpus"]-1) if guest else "0-7",
-          config["ram_mib"] * 928 if guest else 7400000, 4096, parts["guest_probe" if guest else "host_probe"], sep="\n")
-    if not guest:
+          config["ram_mib"] * 928 if guest else (13261652 if "efi" in record else 7400000), 4096, parts["guest_probe" if guest else "host_probe"], sep="\n")
+    if guest and "efi" in record:
+        print("aarch64",state.get("release","example-v10"),parts["guest_os"],parts["guest_cmdline"],sep="\n")
+    elif "efi" in record:
+        assert "BOOT_IMAGE=/xhyper.img" in script
+        print("test-unit","pd2508","build",state.get("cmdline",parts["host_cmdline"]),"VM 123 5678",parts["crosvm"],8,sep="\n")
+    elif not guest:
         print(state.get("serial","test-unit"), "ums9632_d52", "build", state.get("boot",parts["boot"]),sep="\n")
         if record.get("guest"):
             print("VM 123 5678", parts["crosvm"], state.get("cpus",record["guest"]["vcpus"]),sep="\n")

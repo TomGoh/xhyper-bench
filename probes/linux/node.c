@@ -149,3 +149,60 @@ void node_close(const struct run *r)
     printf("DONE %s %d %d %ld %ld\n", token, first_cpu, sched_getcpu(), first_moves, migrations());
 }
 #endif
+
+#ifdef XHB_NODE
+/* Optional, bounded serial batch on one already-open stdio connection.
+ * No shell or executable selection. Only public calibration workloads.
+ * Child owns the stream until its exit. An ambiguous request ends the batch. */
+#include <sys/wait.h>
+#include <time.h>
+
+void node_batch(int *argc, char ***argv)
+{
+    if (*argc != 3 || strcmp((*argv)[1], "--batch")) return;
+    unsigned seconds = decimal((*argv)[2], 7200);
+    if (!seconds) errx(1, "empty batch");
+    alarm(seconds);
+    static char line[512], *args[MAX_ARGS+5];
+    args[0] = (*argv)[0];
+    printf("BATCH2 %ld\n", (long)getpid());
+    fflush(stdout);
+    for (unsigned count = 0; count < 1024; count++) {
+        size_t n = 0;
+        while (n + 1 < sizeof(line)) {
+            ssize_t got = read(STDIN_FILENO, line+n, 1);
+            if (!got && !n) exit(0);
+            if (got != 1 || !line[n]) errx(1, "truncated request");
+            if (line[n++] == '\n') break;
+        }
+        if (!n || line[n-1] != '\n') errx(1, "oversized request");
+        line[n-1] = 0;
+        if (!strcmp(line, "END")) exit(0);
+        int len = 1;
+        for (char *p = strtok(line, " "); p; p = strtok(NULL, " ")) {
+            if (len >= MAX_ARGS+4) errx(1, "too many arguments");
+            args[len++] = p;
+        }
+        args[len] = NULL;
+        if (len < 5 || (strcmp(args[2], "idle") && strcmp(args[2], "memory") &&
+                (strcmp(args[2], "measure") ||
+                 (strcmp(args[3], "host.cpu.integer") && strcmp(args[3], "host.memory.first-touch") &&
+                  strcmp(args[3], "host.memory.first-touch-base") &&
+                  strcmp(args[3], "host.memory.copy") && strcmp(args[3], "host.memory.dependent")))))
+            errx(1, "unsupported batch workload");
+        pid_t child = fork();
+        CHECK(child);
+        if (!child) {
+            *argc = len;
+            *argv = args;
+            return;
+        }
+        int status;
+        CHECK(waitpid(child, &status, 0));
+        if (!WIFEXITED(status) || WEXITSTATUS(status)) errx(1, "failed request");
+        printf("EXIT2 %s\n", args[1]);
+        fflush(stdout);
+    }
+    exit(0);
+}
+#endif

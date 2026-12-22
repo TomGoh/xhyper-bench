@@ -9,7 +9,7 @@ import unittest
 from uuid import uuid4
 
 from xhyper_bench.android import serial
-from xhyper_bench.android.device import _HOST, _HASH
+from xhyper_bench.android.device import _OWNERS, _HASH
 from xhyper_bench.workloads.calibration import uncertainty
 from xhyper_bench.workloads.coexistence import window_evidence
 from .fixture import REPO
@@ -46,7 +46,7 @@ class TransportTests(unittest.TestCase):
             (directory/"exe").write_text("payload")
             (directory/"stat").write_text("0 "*21 + "4567\n")
             self.assertNotIn("\nhash()", _HASH)
-            script = _HASH + "for d in " + _HOST.split("for d in ", 1)[1].replace("/proc/", "./")
+            script = _HASH + "for d in " + _OWNERS.split("for d in ", 1)[1].replace("/proc/", "./")
             result = subprocess.check_output(["sh", "-c", script], text=True, cwd=root)
             self.assertEqual(result.splitlines()[::2], ["VM 77 4567", "1"])
 

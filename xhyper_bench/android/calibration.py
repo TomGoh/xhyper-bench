@@ -17,7 +17,7 @@ def audit(directory, margins=(0, 50_000, 100_000, 250_000, 500_000, 750_000, 1_0
     directory = Path(directory)
     snap = read_snapshot(directory)
     plan = snap["plan"]
-    if plan["scenario"] not in (design.COEXIST, design.SECONDARY, design.CROSS):
+    if plan["scenario"] not in (design.COEXIST, design.RESIDENT, design.SECONDARY, design.CROSS):
         raise ValueError("expected a dual Android scenario")
     design.validate_plan(plan)
     attempts = {a["attempt_id"]: a for a in snap["attempts"]}

@@ -1,4 +1,5 @@
 #include "probe.h"
+#include <time.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -61,4 +62,42 @@ void sha256_run(struct run *r)
         }
     }
     CHECK(close(input));
+}
+
+/* A fixed, serial integer recurrence. All work stays in the current thread.
+ * The read/write compiler barrier keeps each repetition inside its window. */
+static uint64_t thread_time(void)
+{
+    struct timespec ts;
+    CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts));
+    return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+void integer_run(struct run *r)
+{
+    if (r->nargs != 3 || r->args[1] > 8 || r->args[2] > 64)
+        errx(1, "invalid integer workload");
+    r->fields = 2;
+    r->work = 8388608;
+    for (unsigned i = 0; i < r->args[1]+r->args[2]; i++) {
+        uint64_t x = 42;
+        uint64_t start = now_ns(), cpu = thread_time();
+        __asm__ volatile("" : "+r"(x));
+        for (unsigned j = 0; j < 8388608; j++) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+        }
+        __asm__ volatile("" : "+r"(x));
+        uint64_t spent = thread_time() - cpu;
+        uint64_t elapsed = now_ns() - start;
+        if (i && x != r->checksum) errx(1, "integer checksum changed");
+        r->checksum = x;
+        if (i >= r->args[1]) {
+            unsigned k = i-r->args[1];
+            r->samples[k][0] = elapsed;
+            r->samples[k][1] = spent;
+            window_start(k, 0, start);
+        }
+    }
 }

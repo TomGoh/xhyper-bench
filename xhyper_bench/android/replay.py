@@ -4,7 +4,7 @@ from collections import defaultdict
 
 from ..files import digest, encoded, read_json
 from ..workloads import coexistence, probes
-from . import campaign, design, topology
+from . import campaign, design, topology, accounting
 
 
 def verify_placement(slot, raw, device):
@@ -64,6 +64,12 @@ def measure(directory, slot, attempt, op):
             first, last = node["migrations"]
             if node["cpu"] != cpu or node["last_cpu"] != cpu or first != last:
                 raise ValueError("probe_migration")
+    if "bracket_before" in raw or "vcpu_accounting" in state["components"]:
+        accounting.verify(raw)
+        if raw["placement"] != topology.placement(slot, raw):
+            raise ValueError("placement_mismatch")
+        if state["nodes"]["guest"]["runtime"]["work_disk"] != state["components"]["work_disk"]:
+            raise ValueError("guest_disk_mismatch")
     if "baseline" in p:
         verify_placement(slot, raw, campaign.policy(slot)["kind"] == "device")
         for phase in ("before", "after"):

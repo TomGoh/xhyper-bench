@@ -1,5 +1,7 @@
 # 平台 Profile 与公平性检查
 
+[N80 已驻留实验](profiles/n80.md)和 [V10 接入](profiles/v10.md)说明非生命周期控制场景的实际身份核对、双向计量与离线复算。
+
 [按 Profile 查找测试手册](profiles/README.md) · [海信 D52](profiles/d52.md) · [Android 实机执行协议](android.md)
 
 ## Profile 的职责

@@ -6,6 +6,7 @@ from ..files import digest, encoded
 from ..workloads import probes
 from ..workloads.coexistence import object_json
 from .design import roles, workload
+from . import accounting
 
 
 def _close(proc):
@@ -66,6 +67,10 @@ def measure(device, operation, snapshot, checkpoint, raw):
             record.update(boot=boot, pid=int(pid))
             checkpoint({"receivers":{role:dict(boot=boot, pid=int(pid), token=token)}})
             record["before"] = _clock(proc)
+        detailed = slot["profiles"].get("guest", {}).get("id") == "guest.v10"
+        if detailed:
+            raw["bracket_before"] = accounting.capture(device, snapshot)
+            raw["threads_before"] = raw["bracket_before"]["threads"]
         if other in streams:
             _send(streams[other], "GO")
             marker, stamp = _line(streams[other]).split()
@@ -80,6 +85,9 @@ def measure(device, operation, snapshot, checkpoint, raw):
             raw["peer"] = object_json(_line(streams[other]))
             if raw["peer"]["start"] != raw["ready"]:
                 raise ValueError("foreign peer response")
+        if detailed:
+            raw["bracket_after"] = accounting.capture(device, snapshot)
+            raw["threads_after"] = raw["bracket_after"]["threads"]
         for role, proc in streams.items():
             record = raw[role]
             record["after"] = _clock(proc)

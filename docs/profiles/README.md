@@ -4,6 +4,8 @@
 
 | 目标或角色 | 入口 | 当前范围 |
 |---|---|---|
+| N80，`android.n80` | [N80 测试手册](n80.md) | EFI 入口、驻留双向干扰、vCPU 记账和匿名页对照 |
+| 麒麟 V10，`guest.v10` | [V10 测试手册](v10.md) | 受信 SSH、短时授权、断连复核和原件重算 |
 | 海信 D52，`android.d52` | [D52 测试手册](d52.md) | Android 宿主、最小 Linux Guest、OpenHarmony 接入设计、全场景覆盖与证据 |
 | 通用 Android，`android` | [实机后端](../android.md) | 设备身份、探针、通信、校准和恢复。新机型须单独确认能力 |
 | OpenHarmony，`guest.openharmony` | [OpenHarmony Guest 测试手册](openharmony.md) | 完整系统是正式接入目标，基础资源、系统服务、应用和双侧干扰分别验收 |

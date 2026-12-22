@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "scenario": "android.secondary",
+  "pairing": "paired",
+  "max_attempts_per_slot": 1,
+  "analysis_set": "diagnostic",
+  "order_seed": 102,
+  "blocks": [
+    {
+      "block_id": "round1",
+      "variant_order": [
+        "installed-memory",
+        "installed-idle"
+      ]
+    },
+    {
+      "block_id": "round2",
+      "variant_order": [
+        "installed-idle",
+        "installed-memory"
+      ]
+    }
+  ],
+  "variants": {
+    "installed-idle": {
+      "target": "tablet",
+      "artifact_set": "installed",
+      "variant_conditions": {
+        "host.mode": "idle"
+      }
+    },
+    "installed-memory": {
+      "target": "tablet",
+      "artifact_set": "installed",
+      "variant_conditions": {
+        "host.mode": "memory"
+      }
+    }
+  },
+  "cases": [
+    {
+      "case_id": "android.guest.cpu.integer",
+      "case_version": 1,
+      "parameters": {
+        "cpu": 2,
+        "peer_cpu": 5,
+        "peer_mib": 8,
+        "warmup": 1,
+        "repetitions": 3
+      }
+    },
+    {
+      "case_id": "android.guest.memory.copy",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 8192,
+        "passes": 16,
+        "cpu": 2,
+        "peer_cpu": 5,
+        "peer_mib": 8,
+        "warmup": 1,
+        "repetitions": 3
+      }
+    },
+    {
+      "case_id": "android.guest.memory.dependent",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 8192,
+        "seed": 42,
+        "cpu": 2,
+        "peer_cpu": 5,
+        "peer_mib": 8,
+        "warmup": 1,
+        "repetitions": 3
+      }
+    },
+    {
+      "case_id": "android.guest.memory.first-touch",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 32768,
+        "cpu": 2,
+        "peer_cpu": 5,
+        "peer_mib": 8,
+        "warmup": 1,
+        "repetitions": 3
+      }
+    },
+    {
+      "case_id": "android.guest.memory.first-touch-base",
+      "case_version": 1,
+      "parameters": {
+        "size_kib": 32768,
+        "cpu": 2,
+        "peer_cpu": 5,
+        "peer_mib": 8,
+        "warmup": 1,
+        "repetitions": 3
+      }
+    }
+  ]
+}

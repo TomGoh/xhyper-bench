@@ -57,6 +57,11 @@ jobs:
           .venv/bin/xhyper-bench --plugin builtin:android plan "$RUNNER_TEMP/android-cold.json" \
             --inventory examples/android/inventory.example.json --out "$RUNNER_TEMP/android-cold-frozen.json"
 
+          for role in primary secondary; do
+            .venv/bin/xhyper-bench --plugin builtin:android plan "examples/android/n80-v10-$role.json" \
+              --inventory examples/android/n80-v10.inventory.example.json --out "$RUNNER_TEMP/n80-v10-$role.json"
+          done
+
       - name: Replay D52 kernel matrix and reverse interference with local nodes
         working-directory: ${{ runner.temp }}
         run: |

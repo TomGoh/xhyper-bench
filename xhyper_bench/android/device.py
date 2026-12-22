@@ -7,10 +7,11 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 from uuid import UUID
 
 from ..files import digest, encoded, read_json
-from . import design, topology
+from . import design, topology, pd2508
 from . import serial as uart
 
 # No register dumps, global process control or device writes.
@@ -29,9 +30,13 @@ _HOST = """
 getprop ro.serialno
 getprop ro.product.device
 getprop ro.build.fingerprint
+"""
+_SLOT = """
 slot=$(getprop ro.boot.slot_suffix)
 case "$slot" in _a|_b|'') ;; *) exit 2 ;; esac
 xhb_file_digest "/dev/block/by-name/boot$slot"
+"""
+_OWNERS = """
 test "$(id -u)" = 0
 # List only VM descriptor owners, never export command lines or process tables.
 for d in /proc/[0-9]*; do
@@ -131,16 +136,23 @@ class Device:
             raise ValueError("wrong deployment")
         if launch.get("kernel_commit") != slot["artifact"].get("commits", {}).get("kernel"):
             raise ValueError("unbound kernel commit")
-        host = self.read("host", _BASE + "xhb_file_digest " + self.executable("host") + "\n" + _HOST)
+        n80 = slot["profiles"]["host"]["id"] == "android.n80"
+        v10 = slot["profiles"].get("guest", {}).get("id") == "guest.v10"
+        host = self.read("host", _BASE + "xhb_file_digest " + self.executable("host") + "\n"
+                         + _HOST + (pd2508.EFI if n80 else _SLOT) + _OWNERS)
         h = _base(host)
         probe, serial, product, system, boot = host[5:10]
         if not serial or digest(serial.encode()) != _sha(self.config["serial_sha256"]):
             raise ValueError("wrong device")
         profile = slot["profiles"]["host"]
+        if n80:
+            pd2508.host(self, launch, h, boot, parts)
+            if product != "pd2508":
+                raise ValueError("wrong N80 product")
         expected = "ums9632_d52" if profile["id"] == "android.d52" else self.config["product"]
         if (not product or product != expected or not system or digest(system.encode()) != parts["system"]
                 or h["boot"] != launch["host_boot_id"] or h["notes"] != parts["kernel_notes"]
-                or probe != parts["host_probe"] or boot != parts["boot"]):
+                or probe != parts["host_probe"] or (not n80 and boot != parts["boot"])):
             raise ValueError("host identity mismatch")
         if (profile["id"] == "android.d52"
                 and (h["page_bytes"] != 4096 or _cpus(h["online"]) != set(range(8))
@@ -180,9 +192,13 @@ class Device:
                     raise ValueError("ambiguous guest channel")
                 data = uart.facts(self.read("host", self._serial("INFO")))
             else:
-                data = self.read("guest", _BASE + "xhb_file_digest " + self.executable("guest"))
+                data = self.read("guest", _BASE + "xhb_file_digest " + self.executable("guest") + (pd2508.V10 if v10 else ""))
             g = nodes["guest"] = _base(data)
-            if (len(data) != 6 or data[5] != parts["guest_probe"] or g["notes"] != parts["guest_notes"]
+            if v10:
+                g["runtime"] = pd2508.check_guest(self, guest, data[6:], config, parts)
+                if g["page_bytes"] != 4096 or _cpus(g["online"]) != set(range(guest["vcpus"])):
+                    raise ValueError("invalid Guest layout")
+            if (len(data) != (10 if v10 else 6) or data[5] != parts["guest_probe"] or g["notes"] != parts["guest_notes"]
                     or g["boot"] != guest["boot_id"] or g["boot"] == h["boot"]
                     or not config["ram_mib"] * 0.65 < g["ram_kib"] / 1024 <= config["ram_mib"]
                     or len(_cpus(g["online"])) != guest["vcpus"]):
@@ -195,7 +211,7 @@ class Device:
                 raise ValueError("second CPU offline")
             if cpu not in _cpus(node["online"]):
                 raise ValueError("requested CPU offline")
-        if ".cpu." in slot["case_id"]:
+        if slot["case_id"].endswith(".cpu.fixed"):
             if role == "guest" and "guest_serial" in self.config:
                 raise ValueError("serial fixture supports memory probes only")
             tool = "/system/bin/sha256sum" if role == "host" else "/bin/busybox"
@@ -230,6 +246,10 @@ awk '/^(nr_foll_pin_|pgmigrate_|thp_migration_|compact_stall|oom_kill)/ {print $
             script = self._serial("NODE " + " ".join([token, *args]))
             return subprocess.Popen(self.command("host", script), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL)
+        if role == "guest" and self.config.get("guest_batch_socket"):
+            return subprocess.Popen([sys.executable, "-m", "xhyper_bench.android.batch", "client",
+                                     self.config["guest_batch_socket"], snapshot["components"]["guest_probe"],
+                                     token, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         path = self.executable(role)
         expected = snapshot["components"][role+"_probe"]
         script = ('set -eu; result=$(sha256sum ' + path + '); test "${result%% *}" = ' + expected

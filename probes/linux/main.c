@@ -66,6 +66,12 @@ static void publish(const struct run *r, long page_size, uint64_t resolution,
     }
     printf("]");
 #ifdef XHB_NODE
+    if (is_case(r, "host.memory.first-touch") || is_case(r, "host.memory.first-touch-base")) {
+        printf(",\"faults\":[");
+        for (unsigned i = 0; i < r->args[2]; i++)
+            printf("%s[%" PRIu64 ",%" PRIu64 "]", i ? "," : "", r->faults[i][0], r->faults[i][1]);
+        printf("],\"page_policy\":\"%s\"", is_case(r, "host.memory.first-touch-base") ? "nohugepage" : "default");
+    }
     if (r->durations) {
         printf(",\"durations_ns\":[");
         for (unsigned i = 0; i < r->args[2]; i++) {
@@ -78,7 +84,9 @@ static void publish(const struct run *r, long page_size, uint64_t resolution,
         CHECK(munmap(r->durations, r->args[2] * r->args[4] * sizeof(uint64_t)));
     }
 #endif
-    if (r->work)
+    if (is_case(r, "host.cpu.integer"))
+        printf(",\"work\":%" PRIu64 ",\"checksum\":%" PRIu64, r->work, r->checksum);
+    else if (r->work)
         printf(",\"work\":%" PRIu64 ",\"checksum\":%" PRIu64
                ",\"page_policy\":\"nohugepage\",\"verified\":true", r->work, r->checksum);
     if (r->sha256) printf(",\"sha256\":\"%s\"", r->sha256);
@@ -89,6 +97,7 @@ static void publish(const struct run *r, long page_size, uint64_t resolution,
 int main(int argc, char **argv)
 {
 #ifdef XHB_NODE
+    node_batch(&argc, &argv);
     node_open(&argc, &argv);
 #endif
     if (argc < 5 || argc > MAX_ARGS + 2)
@@ -131,10 +140,12 @@ int main(int argc, char **argv)
     }
 #endif
     if (is_case(&r, "host.cpu.fixed")) sha256_run(&r);
+    else if (is_case(&r, "host.cpu.integer")) integer_run(&r);
     else if (is_case(&r, "host.timer.event")) timer_run(&r);
     else if (is_case(&r, "host.ipc.pipe") || is_case(&r, "host.ipc.futex")) ipc_run(&r);
 #ifdef XHB_NODE
-    else if (is_case(&r, "host.memory.mmap-batch")) memory_run(&r, page_size);
+    else if (is_case(&r, "host.memory.mmap-batch") || is_case(&r, "host.memory.first-touch-base"))
+        memory_run(&r, page_size);
 #endif
     else if (is_case(&r, "host.memory.copy") || is_case(&r, "host.memory.dependent") ||
              is_case(&r, "host.memory.cow") || is_case(&r, "host.memory.shared") ||

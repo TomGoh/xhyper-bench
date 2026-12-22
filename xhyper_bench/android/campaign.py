@@ -20,7 +20,7 @@ def generate(inventory, target, builds, scene, policy, cases, *, seed, boots=3, 
         raise PlanError("at least three cohorts and two within-boot repetitions")
     if scene == design.CROSS and len(builds) != 3:
         raise PlanError("three builds required")
-    if scene in (design.SECONDARY, design.COEXIST) and len(builds) != 1:
+    if scene in (design.SECONDARY, design.COEXIST, design.RESIDENT) and len(builds) != 1:
         raise PlanError("reverse and single-build controls are separate plans")
     author = experiment(inventory, target, builds, scene, blocks=1, seed=seed)
     if policy["kind"] == "fixture" or any("host."+case["workload"] in probes.DIAGNOSTICS for case in cases):

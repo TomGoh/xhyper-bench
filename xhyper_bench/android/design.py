@@ -7,6 +7,7 @@ from ..planning import PlanError
 from ..workloads import coexistence, probes
 
 HOST = "android.host-only"
+RESIDENT = "android.resident"
 COEXIST = "android.coexistence"
 CROSS = "android.kernel-matrix"
 SECONDARY = "android.secondary"
@@ -29,24 +30,26 @@ def workload(slot):
 
 
 def register(registry):
-    for key, match in (("android", {}), ("android.d52", dict(platform_family="ums9632", model="d52"))):
+    for key, match in (("android", {}), ("android.d52", dict(platform_family="ums9632", model="d52")),
+                       ("android.n80", dict(platform_family="pd2508", model="n80"))):
         settings = {}
         if match:
             settings["host.page_bytes"] = dict(type="integer", values=[4096], default=4096, enforcement="required")
         registry.profiles[key] = dict(version=1, match=dict(role="host", os="android", **match), settings=settings)
     registry.profiles["guest.openharmony"] = dict(version=1, match=dict(role="guest", os="openharmony"), settings={})
-    for scene in (HOST, COEXIST, CROSS, SECONDARY):
+    registry.profiles["guest.v10"] = dict(version=1, match=dict(role="guest", os="linux", model="v10"), settings={})
+    for scene in (HOST, COEXIST, RESIDENT, CROSS, SECONDARY):
         factors = {}
         if scene == SECONDARY:
             factors["host.mode"] = dict(type="enum", values=["idle", "memory"])
         elif scene != HOST:
-            factors["guest.mode"] = dict(type="enum", values=list(MODES))
+            factors["guest.mode"] = dict(type="enum", values=list(MODES[1:] if scene == RESIDENT else MODES))
         if scene in (CROSS, HOST):
             factors.update({"host." + k: dict(type="string") for k in VARIABLE})
         controls = ["host.fixed", "host.page_bytes", "host.online", "host.ram_class", "host.product", "host.layout"]
         if scene not in (CROSS, HOST):
             controls.extend("host." + k for k in VARIABLE)
-        if scene == SECONDARY:
+        if scene in (SECONDARY, RESIDENT):
             controls.extend(("guest.page_bytes", "guest.online"))
         policy = dict.fromkeys(controls, "must_match")
         window = "guest.window_verified" if scene == SECONDARY else "host.window_verified"
@@ -56,7 +59,7 @@ def register(registry):
             independent_unit="guest_instance" if scene == SECONDARY else "host_boot",
             condition_policy={**policy, **dict.fromkeys(factors, "allowed_to_vary")},
             variant_conditions=factors)
-    for namespace, role, scenes in (("host", "host", [HOST]), ("primary", "host", [COEXIST, CROSS]),
+    for namespace, role, scenes in (("host", "host", [HOST]), ("primary", "host", [COEXIST, RESIDENT, CROSS]),
                                     ("guest", "guest", [SECONDARY])):
         suite = []
         for name in coexistence.CASES:
@@ -78,7 +81,7 @@ def register(registry):
                 caps["guest"] = ["memory-progress"]
             for metric in case["metrics"].values():
                 required = list(COMMON + VARIABLE + (GUEST if role == "guest" else ()))
-                if ".cpu." in name:
+                if name == "host.cpu.fixed":
                     required.append(role + "_hash_tool")
                 metric["required_components"] = required
             case.update(adapter="android", roles=list(caps), capabilities=caps, scenarios=scenes)
@@ -103,7 +106,7 @@ def validate_plan(plan):
         name, _ = workload(slot)
         if name in probes.DIAGNOSTICS and (scene != HOST or plan["analysis_set"] != "diagnostic"):
             raise PlanError("pin tests require a host-only diagnostic plan")
-        if slot["profiles"]["host"]["id"] not in ("android", "android.d52"):
+        if slot["profiles"]["host"]["id"] not in ("android", "android.d52", "android.n80"):
             raise PlanError("expected Android host")
         if slot["timeout_s"] > 120:
             raise PlanError("node observation budget exceeds 120s")
@@ -111,7 +114,13 @@ def validate_plan(plan):
         parts = artifact.get("components", {})
         required = set(COMMON + VARIABLE + (() if scene == HOST else GUEST))
         role, _, mode = roles(slot)
-        if ".cpu." in slot["case_id"]:
+        if slot["profiles"]["host"]["id"] == "android.n80":
+            required.update(("host_cmdline","grub","fat"))
+            if scene != HOST and slot["profiles"]["guest"]["id"] != "guest.v10":
+                raise PlanError("expected a V10 launch record")
+        if slot["profiles"].get("guest",{}).get("id") == "guest.v10":
+            required.update(("guest_os","guest_cmdline","vm_args","vm_file","work_disk"))
+        if name == "host.cpu.fixed":
             required.add(role + "_hash_tool")
         if not required <= parts.keys() or digest(encoded(parts)) != artifact["sha256"]:
             raise PlanError("missing components or invalid Android bundle")
@@ -129,7 +138,9 @@ def validate_plan(plan):
         blocks[slot["block_id"]].add(variant)
     if len(fixed) != 1 or any(v != set(cells) for v in blocks.values()):
         raise PlanError("keep target and non-kernel components fixed and include every variant")
-    if scene in (SECONDARY, COEXIST) and len(builds) != 1:
+    if scene == RESIDENT and (len(cells) != 2 or {m for _,m in cells.values()} != {"idle","memory"}):
+        raise PlanError("resident controls require idle and memory")
+    if scene in (SECONDARY, RESIDENT, COEXIST) and len(builds) != 1:
         raise PlanError("interference requires one build")
     if scene == CROSS:
         if (len(builds) != 3 or any(len(set(col)) != 3 for col in zip(*builds.values()))

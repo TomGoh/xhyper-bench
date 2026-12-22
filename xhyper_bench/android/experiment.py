@@ -13,12 +13,12 @@ from . import design
 def experiment(inventory, target, builds, scene, *, workload="memory.first-touch", blocks=1,
                seed=0, parameters=None):
     """每轮包含全部单元。循环移位配合相反方向，使完整周期内每种位置均衡。"""
-    expected = {design.CROSS: 3, design.COEXIST: 1, design.SECONDARY: 1}
+    expected = {design.CROSS: 3, design.COEXIST: 1, design.RESIDENT: 1, design.SECONDARY: 1}
     if (not builds or len(builds) != len(set(builds)) or blocks < 1
             or len(builds) != expected.get(scene, len(builds))):
         raise ValueError("invalid number of builds or blocks")
     namespace, modes = {design.HOST: ("host", ["absent"]), design.SECONDARY: ("guest", ["idle", "memory"]),
-                        design.CROSS: ("primary", design.MODES), design.COEXIST: ("primary", design.MODES)}[scene]
+                        design.CROSS: ("primary", design.MODES), design.RESIDENT: ("primary", design.MODES[1:]), design.COEXIST: ("primary", design.MODES)}[scene]
     variants = {}
     for build in builds:
         parts = inventory["artifact_sets"][build]["components"]
@@ -49,7 +49,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
     parser.add_argument("target")
-    parser.add_argument("scene", choices=[design.HOST, design.COEXIST, design.CROSS, design.SECONDARY])
+    parser.add_argument("scene", choices=[design.HOST, design.COEXIST, design.RESIDENT, design.CROSS, design.SECONDARY])
     parser.add_argument("builds", nargs="+")
     parser.add_argument("--workload", choices=[k[5:] for k in CASES], default="memory.first-touch")
     parser.add_argument("--blocks", type=int, default=1)

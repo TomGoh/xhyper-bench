@@ -5,9 +5,9 @@
 from pathlib import Path
 import subprocess
 
-from ..files import digest, encoded
+from ..files import digest, encoded, read_json
 from ..workloads import coexistence, probes
-from . import design, stream, topology, campaign
+from . import design, stream, topology, campaign, accounting
 from .device import Device
 
 
@@ -104,9 +104,18 @@ class AndroidAdapter:
         if "baseline" in slot["parameters"]:
             raw["conditions_before"] = campaign.capture(device, slot, snapshot)
         raw["counters_before"] = device.telemetry()
-        raw["threads_before"] = device.threads(snapshot)
+        detailed = slot["profiles"].get("guest", {}).get("id") == "guest.v10"
+        if detailed:
+            ram = read_json(Path(device.config["launch_record"]))["guest"]["configuration"]["ram_mib"]
+            raw["environment_before"] = accounting.environment(device, snapshot, ram)
+        else:
+            raw["threads_before"] = device.threads(snapshot)
         stream.measure(device, operation, snapshot, self.checkpoint, raw)
-        raw["threads_after"] = device.threads(snapshot)
+        if detailed:
+            raw["environment_after"] = accounting.environment(device, snapshot, ram)
+            raw["thread_deltas"] = accounting.delta(raw["bracket_before"],raw["bracket_after"])
+        else:
+            raw["threads_after"] = device.threads(snapshot)
         raw["placement"] = topology.placement(slot, raw)
         raw["counters_after"] = device.telemetry()
         raw["after"] = device.snapshot(slot)

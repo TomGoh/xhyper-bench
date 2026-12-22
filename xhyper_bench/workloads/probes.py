@@ -117,10 +117,20 @@ def accounting(name, args, page_size):
 
 # Explicit opt-in: legacy runners cannot emit per-operation batch evidence.
 BATCH = "host.memory.mmap-batch"
+TOUCH_BASE = "host.memory.first-touch-base"
+INTEGER = "host.cpu.integer"
 NODE_CASES = {
+    TOUCH_BASE: _case({"host.memory.first_touch_base_ns":"ns",
+                       "host.memory.first_touch_base_ns_per_page":"ns/page"}, size_kib=_SIZE),
+    INTEGER: _case({"host.cpu.integer_wall_ns":"ns", "host.cpu.integer_thread_ns":"ns"}),
     BATCH: _case({"host.memory.mmap_batch_ns_per_op": "ns/op"},
                  size_kib=_SIZE, batch_size=_integer(2048, 2, 4096)),
 }
+NODE_CASES[TOUCH_BASE]["parameters"]["warmup"]["maximum"] = 8
+NODE_CASES[TOUCH_BASE]["parameters"]["repetitions"]["maximum"] = 64
+NODE_CASES[INTEGER]["parameters"]["warmup"]["maximum"] = 8
+NODE_CASES[INTEGER]["parameters"]["repetitions"]["maximum"] = 64
+NODE_CASES[INTEGER]["metrics"]["host.cpu.integer_thread_ns"]["clock_type"] = "host.thread_cpu"
 NODE_CASES[BATCH]["parameters"]["repetitions"]["maximum"] = 64
 NODE_CASES[BATCH]["parameters"]["warmup"]["maximum"] = 8
 NODE_CASES[BATCH]["metrics"]["host.memory.mmap_batch_ns_per_op"].update(
@@ -197,13 +207,21 @@ def _samples(stdout, case_id, args):
             "completed", "clock_pair_ns", "empty_ns"}
     if case_id == "host.cpu.fixed":
         keys.add("sha256")
+    if case_id == TOUCH_BASE or (case_id == "host.memory.first-touch" and isinstance(doc, dict) and "faults" in doc):
+        keys.update(("faults", "page_policy"))
+        if (not isinstance(doc, dict) or doc.get("page_policy") != ("nohugepage" if case_id == TOUCH_BASE else "default")
+                or not isinstance(doc.get("faults"), list) or len(doc["faults"]) != args["repetitions"]
+                or any(not isinstance(pair, list) or len(pair)!=2 or not all(map(_uint,pair)) for pair in doc["faults"])):
+            raise ValueError("invalid fault counters")
+    if case_id == INTEGER:
+        keys.update(("work", "checksum"))
     if case_id == BATCH:
         keys.add("durations_ns")
     if case_id in ACCOUNTED:
         keys.update(("work", "checksum", "page_policy", "verified"))
     if not isinstance(doc, dict) or doc.keys() != keys:
         raise ValueError("unexpected probe fields")
-    if (not all(_uint(doc[k]) for k in keys - {"case", "args", "samples", "sha256", "durations_ns", "page_policy", "verified"})
+    if (not all(_uint(doc[k]) for k in keys - {"case", "args", "samples", "sha256", "durations_ns", "page_policy", "verified", "faults"})
             or doc["version"] != 1 or doc["case"] != case_id or not doc["resolution_ns"]
             or doc["page_size"] not in (4096, 16384, 65536)
             or doc["args"] != list(args.values()) or not all(map(_uint, doc["args"]))):
@@ -215,7 +233,7 @@ def _samples(stdout, case_id, args):
     if (not isinstance(rows, list) or doc["completed"] != args["repetitions"]
             or len(rows) != doc["completed"]):
         raise ValueError("incomplete sample set")
-    fields = {"host.memory.mapping": 3, "host.timer.event": 2, "host.cpu.fixed": 2}.get(case_id, 1)
+    fields = {"host.memory.mapping": 3, "host.timer.event": 2, "host.cpu.fixed": 2, INTEGER: 2}.get(case_id, 1)
     for row in rows:
         if not isinstance(row, list) or len(row) != fields or not all(map(_uint, row)):
             raise ValueError("invalid timing sample")
@@ -228,6 +246,8 @@ def _samples(stdout, case_id, args):
                 raise ValueError("invalid hash timing or wait4 precision")
         elif min(row) < doc["resolution_ns"]:
             raise ValueError("duration below clock resolution")
+    if case_id == INTEGER and (doc["work"] != 8388608 or doc["checksum"] != 1876142836090308924):
+        raise ValueError("integer work mismatch")
     if case_id == "host.cpu.fixed" and doc["sha256"] != _SHA256:
         raise ValueError("invalid workload checksum")
     if case_id == BATCH:
@@ -254,6 +274,8 @@ def parse(case_id, parameters, stdout):
             return {"host.memory.copy_Bps": median(work * 10**9 / t for t in times),
                     "host.memory.copy_bytes": work}
         return {next(iter(CASES[case_id]["metrics"])): duration / work}
+    if case_id == INTEGER:
+        return {"host.cpu.integer_wall_ns":duration, "host.cpu.integer_thread_ns":median(v[1] for v in rows)}
     if case_id == BATCH:
         return {"host.memory.mmap_batch_ns_per_op": duration / args["batch_size"]}
     if case_id == "host.cpu.fixed":
@@ -265,6 +287,9 @@ def parse(case_id, parameters, stdout):
     if case_id == "host.memory.mapping":
         return {"host.memory.touch_ns": duration, "host.memory.mmap_ns": median(row[1] for row in rows),
                 "host.memory.munmap_ns": median(row[2] for row in rows)}
+    if case_id == TOUCH_BASE:
+        pages = args["size_kib"] * 1024 // page_size
+        return {"host.memory.first_touch_base_ns":duration, "host.memory.first_touch_base_ns_per_page":duration/pages}
     if case_id == "host.memory.first-touch":
         pages = args["size_kib"] * 1024 // page_size
         return {"host.memory.first_touch_ns": duration, "host.memory.first_touch_ns_per_page": duration / pages}

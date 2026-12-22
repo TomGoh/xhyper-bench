@@ -1,5 +1,7 @@
 # Android 双端基线实验
 
+[N80 已驻留实验](profiles/n80.md)和 [V10 接入](profiles/v10.md)说明非生命周期控制场景的实际身份核对、双向计量与离线复算。
+
 [公共内存负载与证据复算](memory-baseline.md)说明复制带宽、依赖访问延迟、页行为、冷启动排程和外部导入。
 
 按机型选择用例、判断已有实测覆盖和查看待接入设计，请从[海信 D52 测试手册](profiles/d52.md)进入。[OpenHarmony Guest 测试手册](profiles/openharmony.md)说明完整系统的测试目标。本文描述 Android 通用执行接口。

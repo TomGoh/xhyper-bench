@@ -1,0 +1,60 @@
+{
+  "targets": {
+    "tablet": {
+      "stable_id": "example-tablet",
+      "platform": "pd2508",
+      "os": "android",
+      "roles": {
+        "host": {
+          "os": "android",
+          "model": "n80",
+          "platform_family": "pd2508",
+          "capabilities": [
+            "cpu-probe",
+            "memory-probe",
+            "memory-progress"
+          ]
+        },
+        "guest": {
+          "os": "linux",
+          "model": "v10",
+          "capabilities": [
+            "cpu-probe",
+            "memory-probe",
+            "memory-progress"
+          ]
+        }
+      }
+    }
+  },
+  "artifact_sets": {
+    "installed": {
+      "sha256": "be1a4beadced0eebe41297f7c3167b4d5a87548915346bc1ee6c661cb8fceabb",
+      "components": {
+        "xhyper": "79580a17ebcd5a02837251de9a1a244d93aa0339fd7a63f427cebbb6c4bd5ead",
+        "manager": "b8882339eb84290c7b50c16cc420641d2f591640493923b2e0611f5ad7ee87ec",
+        "config": "618f1f52e8df277f79033fc88dfbe3e01b49f2d71e89c9b048df4ae7ed4d02dc",
+        "toolchain": "ef553b9bd9e7b2fbfa7eec7d5fbacc343b371553942f6de693bee1ad21c2d1aa",
+        "system": "3f536af7d19326aa6577aa4ffe9e5865604cda244894f36470a214bb148344c1",
+        "host_probe": "b9e3cee01d80be35e260a756e1c44380e5cb3bddac0689e5ec6938d2cbb56de9",
+        "guest": "8be06aa1557f32952805deab27033b8d0d11a11c17e5cfbfecdf14548f998736",
+        "guest_probe": "dd6e0d7940b6ccb75dd576c6938602b371c9dbb284b3ff8a1d4496f1e4930d29",
+        "guest_notes": "4b9264d8445a1378f337edc34ea79b4aae5359b8bd477b192cda5cda9cd80a0a",
+        "vm_config": "db70ed065bea1f46d0769ea05f0ea3abf68c2d8a903acea7984763aec75ede1e",
+        "crosvm": "021b5b81513efaecb45566542b27a0c5fcf12db86c66181bfc5e85e62f172fad",
+        "kernel": "a6b4dcf5bf2115284a36b38f328d1bb910e4235d30f43e84f72d4e7381fd1ad0",
+        "boot": "99e3b5af00c47eefe470770dc68cac426d3e7944323e8e62f8e195844006f3b2",
+        "kernel_notes": "d4a1d149e59a0a0465ed22714283eb7559a901edcc9c2f1edde16412557c7cc5",
+        "host_cmdline": "698b975d46298216df82dcbfaadec79a49786e7d16365994f4eed4959c0221bc",
+        "grub": "318054c5f3e018bcd0d3878a4002e0ba66a4e249ef925deb5a4648955f6d6c42",
+        "fat": "3a014b2193b8bc01e08e7c93ac3cb6fd33074cf7b850efcc8b73713b99968eed",
+        "guest_os": "4bbe07110eafecfb43e9c9ede3eb9b359a612da199238a2f6e00a6991c4a2eec",
+        "guest_cmdline": "1d14e871c6065959dc39dcb6cea045449df7e8167995d384992546f86f29ef74",
+        "vm_args": "e4b5daf37f880e83b38748127501c200869beea6ad1bc36844912bff23ffa500",
+        "vm_file": "79aaffc1fff0b0fcb6ef3baa195a87b7cdac1be257ba2d336bd4bfd79415912b",
+        "work_disk": "4a73495e79a8deb1481678dbc4a72046de3360241e54962de086843139c5e22e",
+        "vcpu_accounting": "1d4c3decedba18c97c36974c7069a6e99fbd749f180f334f7ed346cd132830a8"
+      }
+    }
+  }
+}
