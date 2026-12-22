@@ -127,6 +127,20 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(result()["status"], expected)
             workers[0][key] = old
 
+        data.update(vmpin_before_kib=0, vmpin_after_kib=0)
+        for w in workers:
+            w.update(held_kib=512, release_start=1600, release_end=1650)
+        self.assertEqual(result()["held_delta_kib"], [512, 512])
+        self.assertEqual(result()["release_ns"], [50, 50])
+        data["vmpin_after_kib"] = 1
+        self.assertEqual(result()["status"], "pin_residual")
+        data["vmpin_after_kib"] = -1
+        self.assertEqual(result()["status"], "residual_unknown")
+        data["vmpin_after_kib"] = 0
+        workers[0]["release_start"] = 1420
+        with self.assertRaises(ValueError):
+            result()
+
     def test_topology_and_migration(self):
         layout = [f"core {n} 0x41 " + ("0xd05" if n < 6 else "0xd41") for n in range(8)]
         d52 = topology.d52(layout + ["cache 3 0-7"])

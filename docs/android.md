@@ -1,5 +1,7 @@
 # Android 双端基线实验
 
+[公共内存负载与证据复算](memory-baseline.md)说明复制带宽、依赖访问延迟、页行为、冷启动排程和外部导入。
+
 按机型选择用例、判断已有实测覆盖和查看待接入设计，请从[海信 D52 测试手册](profiles/d52.md)进入。[OpenHarmony Guest 测试手册](profiles/openharmony.md)说明完整系统的测试目标。本文描述 Android 通用执行接口。
 
 D52 已完成 ADB 身份读回、同版重复和最小 Linux Guest 双向测量。板测使用独立的第二串口适配脚本。下述内建串口配置由该接入方式整理，已离线测试，仍需在新窗口复验。完整 OpenHarmony 启动失败的实例不计入性能比较。它只测已准备好的运行状态，不刷机、不启动或停止虚拟机、不改变全局设置。准备不同版本或状态时，由设备维护者负责切换并提供独立的启动记录。D52 是首个机型配置，OpenHarmony 是一种 Guest 选择。
@@ -119,17 +121,18 @@ python -m xhyper_bench.android.contrasts snapshot --reference base
 - 保存完整 durations_ns，每批验证长度、计时分辨率和逐次时长之和。用每批总时间除以操作数后取各批中位数。mmap_batch_ns_per_op 的版本为 2，evidence_scope 为 batch，不能拼接到原 mmap_ns 的趋势里。新的测量不进入既有套件，须显式选择。
 - 首先在相同设备上以相同产物交替测量并冻结批量大小。对未来其他短操作，先检查状态依赖、资源上限、批次内是否引入无关工作以及分布是否受缓存影响。每个操作族都需独立的完成量验证。禁止用 sleep、预热、清理或其他长操作凑足进度。
 
-## 长期锁页诊断
+## 普通迁移和长期锁页诊断
 
 以下负载只允许在 android.host-only 和 diagnostic 下运行。[生成器](../xhyper_bench/android/experiment.py)自动选择分析集。每次操作只发出一轮请求，默认 64 页，保留原始阶段返回值和单调时钟。示例清单不预设诊断能力，授权后由设备维护者在私有清单声明。缺少能力时停在容量检查。禁止为跑通测试修改安全策略或启用设备调试接口。
 
 | workload | 接口和能力 | 通过依据 |
 |---|---|---|
+| memory.move-pages | move-pages，须指定不同的可用 target_node | 核对非空目标、逐页源和目标、正式迁移返回和内容，单节点或不支持时不计分 |
 | memory.pin-longterm | gup-test-exclusive。只在独占且具备相应内核自测接口的测试环境使用 | 通过 gup_test 的 PIN_LONGTERM_TEST_START 发出写锁页请求，READ 从锁定页取回数据，STOP 后逐字节核验。该内核接口使用全局状态，必须与所有其他 gup_test 使用者互斥 |
 | [memory.uring-fixed](../examples/android/uring-fixed.json) | io-uring-fixed | 注册固定缓冲区，用 WRITE_FIXED 写入另一份临时内存文件，核对完成队列、字节数及独立读回，显式注销 |
 | memory.memfd-concurrent | io-uring-fixed，另设置 second_cpu | 两个不同核心的线程使用各自的 ring，映射同一 memfd。屏障确保两个注册均返回后才允许注销。分别验证完整读回和释放。单列两次调用是否在时间上重叠，不推断内核内部的执行顺序 |
 
-[节点实现](../probes/linux/pin.c)中 setup、pin、read、release 逐项记录，未执行的后续阶段可为 -ECANCELED。setup_unavailable 代表接口或权限条件不足，无性能分数。返回错误、内容不符、释放失败和未触发目标条件分别处理。roundtrip_ns 是整个诊断序列的时间，含读回和释放等步骤，不是单次内核锁页耗时。内存文件并发注册也不等于调用内核的 memfd_pin_folios 接口。公开快照不含追踪原文。
+[节点实现](../probes/linux/pin.c)中锁页请求的 setup、pin、read、release 逐项记录，未执行的后续阶段可为 -ECANCELED。setup_unavailable 代表接口或权限条件不足，无性能分数。返回错误、内容不符、释放失败和未触发目标条件分别处理。roundtrip_ns 是整个诊断序列的时间，含读回和释放等步骤，不是单次内核锁页耗时。内存文件并发注册也不等于调用内核的 memfd_pin_folios 接口。公开快照不含追踪原文。
 
 ### 怎样证明发生了迁移
 

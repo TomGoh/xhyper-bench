@@ -16,7 +16,7 @@ from .numeric import median, percent
 from .observations import classify_observations
 
 
-ANALYSIS_RULES_VERSION = 4
+ANALYSIS_RULES_VERSION = 5
 
 
 def experiment_kind(plan):
@@ -130,7 +130,7 @@ def _plan_report(snapshot, path, reference):
         raise ValueError(f"unsupported pairing {plan['pairing']}")
     observations = []
     groups = defaultdict(list)
-    for signature, observation in classify_observations(snapshot):
+    for signature, observation in classify_observations(snapshot, path):
         groups[encoded(signature)].append(observation)
         observations.append(observation)
     coverage, variant_coverage = summarize_coverage(snapshot, observations)
@@ -145,8 +145,15 @@ def _plan_report(snapshot, path, reference):
             for candidate, contrast in group["comparisons"].items():
                 contrast["order_sensitivity"] = _order_sensitivity(contrast, rows, candidate, reference, issued)
         summaries.append(group)
+    extra = {}
+    if any(s.get("adapter") == "android" and "baseline" in s["parameters"] for s in plan["slots"]):
+        from .replication import cold_summary, sample_times
+        from ..android.campaign import policy
+        extra["provenance"] = policy(plan["slots"][0])["kind"]
+        extra["cold_boot_groups"] = cold_summary(snapshot, observations, reference)
+        extra["timing_distributions"] = sample_times(path, observations)
     return {
-        "plan_id": snapshot["plan_id"], **snapshot_status(snapshot),
+        **extra, "plan_id": snapshot["plan_id"], **snapshot_status(snapshot),
         "snapshot": str(path), "plan_sha256": snapshot["plan_sha256"], "variants": plan["variants"],
         "pairing": plan["pairing"], "analysis_set": plan.get("analysis_set", "primary"),
         "condition_policy": plan["condition_policy"], "reference": reference,

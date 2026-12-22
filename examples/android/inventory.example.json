@@ -28,7 +28,7 @@
   },
   "artifact_sets": {
     "base": {
-      "sha256": "69b7537d587735e3b7a33a7db3838882f9fefa5f52b4c276d842db75ff40f3b6",
+      "sha256": "5fc7547eca59f7822667a0b2956b9c86ad08d4cc97828d128b0cdd2e0714b50d",
       "components": {
         "xhyper": "88c6748d107157a0400a5a5fa528bb8727f777b8c63a2288c00a5fa7992faf13",
         "manager": "b30d84eb9a4f56f4b51c412caab5bb415f9ccba94df8f5d35ae94e1293e50446",
@@ -45,14 +45,15 @@
         "vm_config": "9d223888151b94cd48979a6dae5d49534529dbdc3d4862003ce7073975fa1dff",
         "crosvm": "585edae8cd184b112c60ec3862baf4cdbbb68d129808567754e06e4d173efdde",
         "host_hash_tool": "3b8eb29a863885d8758eced1a2b5121902e4f646a1e0db469fa9529ac20fa1ec",
-        "guest_hash_tool": "abef4d005994ae7c7e55c3b649168c2ded6ef71d606f9a3866fab59dc6760666"
+        "guest_hash_tool": "abef4d005994ae7c7e55c3b649168c2ded6ef71d606f9a3866fab59dc6760666",
+        "frontend_apk": "f3ae1b4a07f61111c8a972e877c67c953fffc80533d77381bcbef4ce87ad5ace"
       },
       "commits": {
         "kernel": "013a0da9fa16392f98ef02f13845eac407ad77cc"
       }
     },
     "previous": {
-      "sha256": "3e2f8f6a9d8eaf9d3a67e8f5ea3bdd9a205f1bf93ddd36f3b60b88f08f1da7b3",
+      "sha256": "2a2c97421b0513a7a304af409fb7781ade97a6df1f03e1487e0471c88d2b8559",
       "components": {
         "xhyper": "88c6748d107157a0400a5a5fa528bb8727f777b8c63a2288c00a5fa7992faf13",
         "manager": "b30d84eb9a4f56f4b51c412caab5bb415f9ccba94df8f5d35ae94e1293e50446",
@@ -69,14 +70,15 @@
         "vm_config": "9d223888151b94cd48979a6dae5d49534529dbdc3d4862003ce7073975fa1dff",
         "crosvm": "585edae8cd184b112c60ec3862baf4cdbbb68d129808567754e06e4d173efdde",
         "host_hash_tool": "3b8eb29a863885d8758eced1a2b5121902e4f646a1e0db469fa9529ac20fa1ec",
-        "guest_hash_tool": "abef4d005994ae7c7e55c3b649168c2ded6ef71d606f9a3866fab59dc6760666"
+        "guest_hash_tool": "abef4d005994ae7c7e55c3b649168c2ded6ef71d606f9a3866fab59dc6760666",
+        "frontend_apk": "f3ae1b4a07f61111c8a972e877c67c953fffc80533d77381bcbef4ce87ad5ace"
       },
       "commits": {
         "kernel": "629c1e5cf89333883781dba26a28adabc616efaa"
       }
     },
     "next": {
-      "sha256": "8b84b57b19e1de6d1e27546b26d8d7f57a4c8b41212ad76f715a0e80d7633c13",
+      "sha256": "0a74aa323d65a50a18a88d679cc0e9b7ef2906b1239d244aea3d96c52ba35797",
       "components": {
         "xhyper": "88c6748d107157a0400a5a5fa528bb8727f777b8c63a2288c00a5fa7992faf13",
         "manager": "b30d84eb9a4f56f4b51c412caab5bb415f9ccba94df8f5d35ae94e1293e50446",
@@ -93,7 +95,8 @@
         "vm_config": "9d223888151b94cd48979a6dae5d49534529dbdc3d4862003ce7073975fa1dff",
         "crosvm": "585edae8cd184b112c60ec3862baf4cdbbb68d129808567754e06e4d173efdde",
         "host_hash_tool": "3b8eb29a863885d8758eced1a2b5121902e4f646a1e0db469fa9529ac20fa1ec",
-        "guest_hash_tool": "abef4d005994ae7c7e55c3b649168c2ded6ef71d606f9a3866fab59dc6760666"
+        "guest_hash_tool": "abef4d005994ae7c7e55c3b649168c2ded6ef71d606f9a3866fab59dc6760666",
+        "frontend_apk": "f3ae1b4a07f61111c8a972e877c67c953fffc80533d77381bcbef4ce87ad5ace"
       },
       "commits": {
         "kernel": "76000cb2df5b626ee16eb52de2c12caf2da4cd01"

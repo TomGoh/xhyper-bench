@@ -22,7 +22,7 @@ def _metric(name, unit):
         clock = "host.monotonic"
     neutral = unit == "B" or name in ("host.timer.event.reads", "host.timer.event.expirations")
     return dict(unit=unit, metric_version=1, ratio_scale=True, clock_type=clock,
-                direction="neutral" if neutral else "lower")
+                direction="neutral" if neutral else "higher" if unit == "B/s" else "lower")
 
 
 def _case(metrics, *, tail=False, **extra):
@@ -81,6 +81,40 @@ CASES = {
 }
 
 
+COPY = "host.memory.copy"
+DEPENDENT = "host.memory.dependent"
+PAGE_WORK = ("host.memory.cow", "host.memory.shared", "host.memory.refault")
+ACCOUNTED = (COPY, DEPENDENT, *PAGE_WORK)
+for _name in ACCOUNTED:
+    _extra = {}
+    if _name == COPY:
+        _metrics = {"host.memory.copy_Bps": "B/s", "host.memory.copy_bytes": "B"}
+        _extra["passes"] = _integer(4, 1, 64)
+    elif _name == DEPENDENT:
+        _metrics = {"host.memory.dependent_ns_per_access": "ns/access"}
+        _extra["seed"] = _integer(42, 1, 2**32 - 1)
+    else:
+        _metrics = {_name+"_ns_per_page": "ns/page"}
+    _spec = _case(_metrics, size_kib=_integer(8192, 64, 32768), **_extra)
+    _spec["parameters"]["warmup"]["maximum"] = 8
+    _spec["parameters"]["repetitions"]["maximum"] = 256
+    CASES[_name] = _spec
+
+
+def accounting(name, args, page_size):
+    """每个正式样本的有效字节、依赖访问或实际写页数，以及独立计算的校验值。"""
+    size = args["size_kib"] * 1024
+    if name == COPY:
+        checksum = sum(((j * 73 + 19) % 256) * (j + 1) for j in range(256))
+        return size * args["passes"], checksum * (size // 256)
+    if name == DEPENDENT:
+        nodes = size // 64
+        return nodes * ((65536 + nodes - 1) // nodes), 16 * nodes * (nodes - 1) // 2
+    if name in PAGE_WORK:
+        return size // page_size, 165 * (size // page_size)
+    raise ValueError("unknown accounting unit")
+
+
 # Explicit opt-in: legacy runners cannot emit per-operation batch evidence.
 BATCH = "host.memory.mmap-batch"
 NODE_CASES = {
@@ -97,6 +131,11 @@ PIN = "host.memory.pin-longterm"
 FIXED = "host.memory.uring-fixed"
 SHARED = "host.memory.memfd-concurrent"
 PIN_CASES = (PIN, FIXED, SHARED)
+MOVE = "host.memory.move-pages"
+DIAGNOSTICS = (*PIN_CASES, MOVE)
+NODE_CASES[MOVE] = _case({MOVE+".roundtrip_ns": "ns"}, pages=_integer(64, 1, 256),
+                         target_node=_integer(1, 0, 1023))
+NODE_CASES[MOVE]["parameters"].update(warmup=_integer(0, 0, 0), repetitions=_integer(1, 1, 1))
 for _name in PIN_CASES:
     _spec = _case({_name + ".roundtrip_ns": "ns"}, pages=_integer(64, 1, 256))
     _spec["parameters"].update(warmup=_integer(0, 0, 0), repetitions=_integer(1, 1, 1))
@@ -119,6 +158,8 @@ def validate(case_id, parameters):
         raise ValueError("shared pin workers need separate CPUs")
     if "size_kib" in args:
         size = args["size_kib"]
+        if case_id == COPY and size * args["passes"] > 256 * 1024:
+            raise ValueError("copy exceeds 256 MiB per sample")
         if case_id == BATCH and size * args["batch_size"] > 64 * 1024**2:
             raise ValueError("batch exceeds 64 GiB virtual address limit")
         if size & (size - 1):
@@ -158,13 +199,18 @@ def _samples(stdout, case_id, args):
         keys.add("sha256")
     if case_id == BATCH:
         keys.add("durations_ns")
+    if case_id in ACCOUNTED:
+        keys.update(("work", "checksum", "page_policy", "verified"))
     if not isinstance(doc, dict) or doc.keys() != keys:
         raise ValueError("unexpected probe fields")
-    if (not all(_uint(doc[k]) for k in keys - {"case", "args", "samples", "sha256", "durations_ns"})
+    if (not all(_uint(doc[k]) for k in keys - {"case", "args", "samples", "sha256", "durations_ns", "page_policy", "verified"})
             or doc["version"] != 1 or doc["case"] != case_id or not doc["resolution_ns"]
             or doc["page_size"] not in (4096, 16384, 65536)
             or doc["args"] != list(args.values()) or not all(map(_uint, doc["args"]))):
         raise ValueError("probe identity, clock or parameter mismatch")
+    if case_id in ACCOUNTED and (doc["verified"] is not True or doc["page_policy"] != "nohugepage"
+            or (doc["work"], doc["checksum"]) != accounting(case_id, args, doc["page_size"])):
+        raise ValueError("memory work or checksum mismatch")
     rows = doc["samples"]
     if (not isinstance(rows, list) or doc["completed"] != args["repetitions"]
             or len(rows) != doc["completed"]):
@@ -202,6 +248,12 @@ def parse(case_id, parameters, stdout):
     rows, page_size = _samples(stdout, case_id, args)
     times = sorted(row[0] for row in rows)
     duration = median(times)
+    if case_id in ACCOUNTED:
+        work, _ = accounting(case_id, args, page_size)
+        if case_id == COPY:
+            return {"host.memory.copy_Bps": median(work * 10**9 / t for t in times),
+                    "host.memory.copy_bytes": work}
+        return {next(iter(CASES[case_id]["metrics"])): duration / work}
     if case_id == BATCH:
         return {"host.memory.mmap_batch_ns_per_op": duration / args["batch_size"]}
     if case_id == "host.cpu.fixed":

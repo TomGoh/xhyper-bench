@@ -1,5 +1,7 @@
 # OpenHarmony Guest 测试手册
 
+[公共内存负载与证据复算](../memory-baseline.md)说明复制带宽、依赖访问延迟、页行为、冷启动排程和外部导入。 完整系统独立立组，系统入口与独立 Viewer 分开，逐项保留启动、显示、输入、内存及关机结果。
+
 2026-12-21 核对 · Guest Profile `guest.openharmony` v1 · 首个目标平台为[海信 D52](d52.md)
 
 **完整 OpenHarmony 是 D52 的正式测试环境。** 需要在运行 OpenHarmony 系统服务、图形栈和应用的虚拟机里执行负载，测量 Guest 内部性能、Android 宿主受到的影响，以及最终用户看见的响应。最小 Linux Guest 保留为底层对照，两者分别建立基线。

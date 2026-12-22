@@ -6,7 +6,7 @@ import random
 
 from ..files import read_json
 from ..workloads.coexistence import CASES
-from ..workloads.probes import PIN_CASES
+from ..workloads.probes import DIAGNOSTICS
 from . import design
 
 
@@ -36,7 +36,7 @@ def experiment(inventory, target, builds, scene, *, workload="memory.first-touch
         n = (i // 2) % len(order)
         row = order[n:] + order[:n]
         schedule.append(dict(block_id=f"round{i+1}", variant_order=row[::-1] if i % 2 else row))
-    diagnostic = "host." + workload in PIN_CASES
+    diagnostic = "host." + workload in DIAGNOSTICS
     if diagnostic and scene != design.HOST:
         raise ValueError("pin diagnostics require host-only")
     return dict(schema_version=1, scenario=scene, pairing="paired", max_attempts_per_slot=1,

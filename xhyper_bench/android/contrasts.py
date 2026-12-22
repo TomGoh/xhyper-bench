@@ -12,6 +12,7 @@ from ..export import read_snapshot
 from ..files import digest, encoded, read_json
 from ..reporting.observations import classify_observations
 from ..reporting.coverage import snapshot_status
+from ..reporting.replication import distribution
 from ..workloads import coexistence
 from . import design
 
@@ -55,9 +56,10 @@ def _replay(path, slot, op, obs):
         raise ValueError("measurement replay failed")
     stats = {"value":obs["value"]}
     if obs["metric_id"] == "host.memory.first_touch_ns" and params["repetitions"] >= 100:
-        samples = sorted(v[0] for v in coexistence.object_json(raw["output"])["samples"])
-        for p in (95, 99):
-            stats[f"p{p}"] = samples[(len(samples) * p - 1) // 100]
+        summary = distribution(v[0] for v in coexistence.object_json(raw["output"])["samples"])
+        for tail in ("p95", "p99"):
+            if summary[tail] is not None:
+                stats[tail] = summary[tail]
     return stats
 
 
@@ -74,7 +76,7 @@ def analyze(path, reference):
     attempts = {a["attempt_id"]:a for a in snap["attempts"]}
     ops = {o["attempt_id"]:o for o in snap["operations"]}
     groups = defaultdict(dict)
-    for signature, obs in classify_observations(snap):
+    for signature, obs in classify_observations(snap, path):
         aid = obs["attempt_id"]
         if obs["exclusions"] or not attempts[aid]["completed"]:
             continue

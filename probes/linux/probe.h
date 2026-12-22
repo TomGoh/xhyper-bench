@@ -10,6 +10,7 @@ struct run {
     unsigned args[MAX_ARGS]; /* cpu, warmup, repetitions, case parameters */
     unsigned nargs, fields;
     uint64_t samples[MAX_SAMPLES][MAX_FIELDS];
+    uint64_t work, checksum;
     const char *sha256;
 #ifdef XHB_NODE
     uint64_t *durations;
@@ -33,6 +34,7 @@ void sha256_run(struct run *r);
 
 #ifdef XHB_NODE
 #ifdef XHB_PIN
+void migrate_run(struct run *r, long page_size);
 void pin_run(struct run *r, long page_size);
 #endif
 void node_pinned(void);

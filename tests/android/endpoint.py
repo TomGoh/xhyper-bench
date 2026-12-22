@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import time
 
 root = Path(__file__).resolve().parent
 state = json.loads((root/"phone.json").read_text())
@@ -47,16 +48,20 @@ elif "CPU implementer" in script:
         print("core",cpu,"0x41","0xd05" if cpu<6 else "0xd41")
     print("cache 3 0-7")
 elif "Cpus_allowed_list" in script:
-    for cpu in range(4):
-        print(cpu,100+cpu,200,cpu,cpu,0,1000)
+    for cpu in range(record["guest"]["vcpus"]):
+        print(cpu,100+cpu,200,cpu,cpu,0,time.monotonic_ns())
+elif "kernel/tainted" in script:
+    print("fixture-g"+record["kernel_commit"][:12], boot, state.get("taint",0), state.get("modules",0),
+          750,"never","never",315,0,"AC","Awake",sep="\n")
 elif "MemAvailable" in script:
     print("Mlocked: 3456")
 elif "MemTotal" in script:
-    print(boot, parts["guest_notes" if guest else "kernel_notes"], "0-3" if guest else "0-7",
-          1900000 if guest else 7400000, 4096, parts["guest_probe" if guest else "host_probe"], sep="\n")
+    config = record["guest"]["configuration"] if guest else {}
+    print(boot, parts["guest_notes" if guest else "kernel_notes"], "0-%d" % (config["vcpus"]-1) if guest else "0-7",
+          config["ram_mib"] * 928 if guest else 7400000, 4096, parts["guest_probe" if guest else "host_probe"], sep="\n")
     if not guest:
         print(state.get("serial","test-unit"), "ums9632_d52", "build", state.get("boot",parts["boot"]),sep="\n")
         if record.get("guest"):
-            print("VM 123 5678", parts["crosvm"], state.get("cpus",4),sep="\n")
+            print("VM 123 5678", parts["crosvm"], state.get("cpus",record["guest"]["vcpus"]),sep="\n")
 else:
     raise ValueError("unknown query")

@@ -7,7 +7,7 @@ import subprocess
 
 from ..files import digest, encoded
 from ..workloads import coexistence, probes
-from . import design, stream, topology
+from . import design, stream, topology, campaign
 from .device import Device
 
 
@@ -76,7 +76,10 @@ class AndroidAdapter:
         if slot.get("executor_sha256") != self.executor_sha256 or code_identity() != self.executor_sha256:
             return dict(ready=False, reason_code="executor_mismatch")
         try:
-            snapshot = self.device(slot).snapshot(slot)
+            device = self.device(slot)
+            snapshot = device.snapshot(slot)
+            if "baseline" in slot["parameters"]:
+                campaign.capture(device, slot, snapshot)
             return dict(ready=True, snapshot=snapshot, **_identity(snapshot))
         except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
             return dict(ready=False, reason_code="deployment_unconfirmed")
@@ -98,6 +101,8 @@ class AndroidAdapter:
         if raw["executor"] != slot["executor_sha256"]:
             raise ValueError("executor drift")
         device = self.device(slot)
+        if "baseline" in slot["parameters"]:
+            raw["conditions_before"] = campaign.capture(device, slot, snapshot)
         raw["counters_before"] = device.telemetry()
         raw["threads_before"] = device.threads(snapshot)
         stream.measure(device, operation, snapshot, self.checkpoint, raw)
@@ -105,6 +110,8 @@ class AndroidAdapter:
         raw["placement"] = topology.placement(slot, raw)
         raw["counters_after"] = device.telemetry()
         raw["after"] = device.snapshot(slot)
+        if "baseline" in slot["parameters"]:
+            raw["conditions_after"] = campaign.capture(device, slot, raw["after"])
         outcome = dict(completed=False, start_state="confirmed", observation_end="interrupted",
                        target_state="exited", target_exit=0, **_identity(snapshot))
         if raw["after"] != snapshot:
@@ -114,8 +121,9 @@ class AndroidAdapter:
         try:
             if coexistence.object_json(raw["output"])["page_size"] != snapshot["nodes"][role]["page_bytes"]:
                 raise ValueError("wrong page size")
-            if name in probes.PIN_CASES:
-                result = raw["diagnostic"] = coexistence.pin_result(raw, name, params)
+            if name in probes.DIAGNOSTICS:
+                result = raw["diagnostic"] = (coexistence.migration_result(raw, params) if name == probes.MOVE
+                                              else coexistence.pin_result(raw, name, params))
                 if not result["api_completed"]:
                     return dict(outcome, reason_code=result["status"], observation_end="target_exit")
                 values = {name + ".roundtrip_ns": result["elapsed_ns"]}

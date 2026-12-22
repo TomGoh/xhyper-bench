@@ -23,16 +23,18 @@ struct worker {
     unsigned char *data, *readback;
     size_t len;
     int setup, pin, read, release;
-    uint64_t start, end;
+    uint64_t start, end, release_start, release_end;
     pthread_barrier_t *sync;
     unsigned cpu;
-    long tid;
+    long tid, held_kib;
 };
 
 static int status(int rc)
 {
     return rc < 0 ? -errno : rc;
 }
+
+static long pinned_kib(void);
 
 static void gup(struct worker *w)
 {
@@ -49,8 +51,11 @@ static void gup(struct worker *w)
     w->pin = status(ioctl(fd, PIN_START, &req));
     w->end = now_ns();
     if (!w->pin) {
+        w->held_kib = pinned_kib();
         w->read = status(ioctl(fd, PIN_READ, &dest));
+        w->release_start = now_ns();
         w->release = status(ioctl(fd, PIN_STOP));
+        w->release_end = now_ns();
     }
     CHECK(close(fd));
 }
@@ -109,12 +114,29 @@ static void *registered(void *arg)
     }
     /* Neither ring may unregister before BOTH registration calls return. */
     if (w->sync) pthread_barrier_wait(w->sync);
+    if (!w->pin) w->held_kib = pinned_kib();
+    /* Include both registrations in each process-wide sample, even on the slower CPU. */
+    if (w->sync) pthread_barrier_wait(w->sync);
     if (!w->pin) {
         w->read = fixed_write(fd, &p, w);
+        w->release_start = now_ns();
         w->release = status(syscall(__NR_io_uring_register, fd, IORING_UNREGISTER_BUFFERS, NULL, 0));
+        w->release_end = now_ns();
     }
     if (fd >= 0) CHECK(close(fd));
     return NULL;
+}
+
+static long pinned_kib(void)
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    long result = -1;
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "VmPin: %ld kB", &result) == 1) break;
+    fclose(f);
+    return result;
 }
 
 void pin_run(struct run *r, long page_size)
@@ -135,12 +157,13 @@ void pin_run(struct run *r, long page_size)
     if (pair && pthread_barrier_init(&sync, NULL, 2)) errx(1, "barrier_init");
     for (int i = 0; i <= pair; i++) {
         w[i] = (struct worker){ .len = len, .pin = -ECANCELED, .read = -ECANCELED,
-            .release = -ECANCELED, .sync = pair ? &sync : NULL, .cpu = r->args[i ? 4 : 0] };
+            .release = -ECANCELED, .held_kib = -1, .sync = pair ? &sync : NULL, .cpu = r->args[i ? 4 : 0] };
         w[i].data = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (w[i].data == MAP_FAILED) err(1, "memfd mapping");
         w[i].readback = allocate(len);
     }
     for (size_t j = 0; j < len; j++) w[0].data[j] = (unsigned char)(j ^ (j >> 8) ^ (j >> 16));
+    long prior = pinned_kib();
     uint64_t start = now_ns();
     if (pair && pthread_create(&thread, NULL, registered, &w[1])) errx(1, "thread");
     if (direct) gup(w);
@@ -151,20 +174,82 @@ void pin_run(struct run *r, long page_size)
     window_start(0, 0, start);
     printf("{\"version\":1,\"case\":\"%s\",\"page_size\":%ld,\"args\":[", r->name, page_size);
     for (unsigned i = 0; i < r->nargs; i++) printf("%s%u", i ? "," : "", r->args[i]);
-    printf("],\"elapsed_ns\":%" PRIu64 ",\"workers\":[", end - start);
+    printf("],\"elapsed_ns\":%" PRIu64 ",\"vmpin_before_kib\":%ld,\"vmpin_after_kib\":%ld,\"workers\":[",
+           end - start, prior, pinned_kib());
     for (int i = 0; i <= pair; i++) {
         int verified = !w[i].read;
         for (size_t j = 0; j < len && verified; j++)
             verified = w[i].readback[j] == (unsigned char)(j ^ (j >> 8) ^ (j >> 16));
         printf("%s{\"tid\":%ld,\"cpu\":%u,\"setup\":%d,\"pin\":%d,\"read\":%d,\"release\":%d,"
-               "\"verified\":%s,\"start\":%" PRIu64 ",\"end\":%" PRIu64 "}",
+               "\"verified\":%s,\"start\":%" PRIu64 ",\"end\":%" PRIu64
+               ",\"held_kib\":%ld,\"release_start\":%" PRIu64 ",\"release_end\":%" PRIu64 "}",
                i ? "," : "", w[i].tid, w[i].cpu, w[i].setup, w[i].pin, w[i].read, w[i].release,
-               verified ? "true" : "false", w[i].start, w[i].end);
+               verified ? "true" : "false", w[i].start, w[i].end, w[i].held_kib, w[i].release_start, w[i].release_end);
         CHECK(munmap(w[i].data, len));
         CHECK(munmap(w[i].readback, len));
     }
     CHECK(close(fd));
     puts("]}");
+    fflush(stdout);
+}
+#endif
+
+#ifdef XHB_PIN
+/* Only our anonymous, populated pages. Never use MOVE_ALL or global policy. */
+static int query(int n, void **pages, int *nodes, int *result)
+{
+#ifdef __NR_move_pages
+    return status(syscall(__NR_move_pages, 0, n, pages, nodes, result, 0));
+#else
+    return -ENOSYS;
+#endif
+}
+
+static void publish_nodes(const char *key, const int *values, unsigned n)
+{
+    printf(",\"%s\":[", key);
+    for (unsigned i = 0; i < n; i++) printf("%s%d", i ? "," : "", values[i]);
+    printf("]");
+}
+
+void migrate_run(struct run *r, long page_size)
+{
+    const unsigned n = r->args[3], target = r->args[4];
+    if (r->nargs != 5 || r->args[1] || r->args[2] != 1 || !n || n > 256 || target > 1023)
+        errx(1, "invalid migration arguments");
+    int before[256], after[256], moved[256], dest[256];
+    void *pages[256];
+    size_t bytes = n * page_size;
+    unsigned char *base = allocate(bytes);
+    CHECK(madvise(base, bytes, MADV_NOHUGEPAGE));
+    for (size_t i = 0; i < bytes; i++) base[i] = (unsigned char)(i ^ (i >> 8) ^ (i >> 16));
+    for (unsigned i = 0; i < n; i++) {
+        pages[i] = base + i * page_size;
+        before[i] = after[i] = moved[i] = -ECANCELED;
+        dest[i] = target;
+    }
+    int pre = query(n, pages, NULL, before);
+    int eligible = !pre;
+    for (unsigned i = 0; i < n; i++)
+        if (before[i] < 0 || before[i] == dest[i]) eligible = 0;
+    int rc = -ECANCELED, post = -ECANCELED;
+    uint64_t start = now_ns();
+    if (eligible) rc = query(n, pages, dest, moved);
+    uint64_t end = now_ns();
+    if (eligible) post = query(n, pages, NULL, after);
+    int ok = 1;
+    for (size_t i = 0; i < bytes; i++)
+        if (base[i] != (unsigned char)(i ^ (i >> 8) ^ (i >> 16))) ok = 0;
+    CHECK(munmap(base, bytes));
+    window_start(0, 0, start);
+    printf("{\"version\":1,\"case\":\"%s\",\"page_size\":%ld,\"args\":[%u,0,1,%u,%u],"
+           "\"pre\":%d,\"requested\":%s,\"rc\":%d,\"post\":%d,\"verified\":%s,"
+           "\"elapsed_ns\":%" PRIu64, r->name, page_size, r->args[0], n, target,
+           pre, eligible ? "true" : "false", rc, post, ok ? "true" : "false", end-start);
+    publish_nodes("before", before, n);
+    publish_nodes("moved", moved, n);
+    publish_nodes("after", after, n);
+    puts("}");
     fflush(stdout);
 }
 #endif

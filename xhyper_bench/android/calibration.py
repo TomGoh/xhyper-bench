@@ -24,7 +24,7 @@ def audit(directory, margins=(0, 50_000, 100_000, 250_000, 500_000, 750_000, 1_0
     slots = {s["slot_id"]: s for s in plan["slots"] if design.roles(s)[2] != "absent"}
     status = snapshot_status(snap)
     eligible = defaultdict(set)
-    for _, observation in classify_observations(snap):
+    for _, observation in classify_observations(snap, directory):
         if not observation["exclusions"] and observation["eligibility"] == "eligible":
             eligible[observation["attempt_id"]].add(observation["metric_id"])
     audited, covered = [], set()

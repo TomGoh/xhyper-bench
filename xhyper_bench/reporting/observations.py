@@ -315,7 +315,7 @@ def _classify(row, slot, attempt, plan, checks, conflicted_paths):
                        "eligibility": eligibility, "exclusions": excluded}
 
 
-def classify_observations(snapshot):
+def classify_observations(snapshot, directory=None):
     """按指标表的原始顺序生成比较签名和分类后的观测。
 
     Args:
@@ -335,9 +335,18 @@ def classify_observations(snapshot):
         checks[check["attempt_id"]].append(check)
     conflicted = {path for row in snapshot["evidence"] if "conflicts_with_path" in row
                   for path in (row["path"], row["conflicts_with_path"])}
+    invalid = {}
+    if any(s.get("adapter") == "android" for s in slots.values()):
+        from ..android.replay import audit
+        invalid = audit(snapshot, directory)
     for row in snapshot["metrics"]:
         # Older exports may omit null bounds. New adapter receipts must supply them.
         validate_values(row["observation_kind"], row.get("value"), row.get("lower"), row.get("upper"),
                         row["metric_id"])
         attempt = attempts[row["attempt_id"]]
-        yield _classify(row, slots[attempt["slot_id"]], attempt, plan, checks[row["attempt_id"]], conflicted)
+        signature, obs = _classify(row, slots[attempt["slot_id"]], attempt, plan, checks[row["attempt_id"]], conflicted)
+        reasons = invalid.get((row["attempt_id"], row["metric_id"]))
+        if reasons:
+            obs["eligibility"] = "ineligible"
+            obs["exclusions"].extend(reasons)
+        yield signature, obs

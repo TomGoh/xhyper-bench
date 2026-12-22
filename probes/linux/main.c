@@ -78,6 +78,9 @@ static void publish(const struct run *r, long page_size, uint64_t resolution,
         CHECK(munmap(r->durations, r->args[2] * r->args[4] * sizeof(uint64_t)));
     }
 #endif
+    if (r->work)
+        printf(",\"work\":%" PRIu64 ",\"checksum\":%" PRIu64
+               ",\"page_policy\":\"nohugepage\",\"verified\":true", r->work, r->checksum);
     if (r->sha256) printf(",\"sha256\":\"%s\"", r->sha256);
     puts("}");
     if (fflush(stdout) || ferror(stdout)) errx(1, "incomplete probe output");
@@ -115,6 +118,11 @@ int main(int argc, char **argv)
     uint64_t empty = now_ns() - start;
 
 #ifdef XHB_PIN
+    if (is_case(&r, "host.memory.move-pages")) {
+        migrate_run(&r, page_size);
+        node_close(&r);
+        return 0;
+    }
     if (is_case(&r, "host.memory.pin-longterm") || is_case(&r, "host.memory.memfd-concurrent") ||
         is_case(&r, "host.memory.uring-fixed")) {
         pin_run(&r, page_size);
@@ -128,7 +136,10 @@ int main(int argc, char **argv)
 #ifdef XHB_NODE
     else if (is_case(&r, "host.memory.mmap-batch")) memory_run(&r, page_size);
 #endif
-    else if (is_case(&r, "host.memory.first-touch") || is_case(&r, "host.memory.mapping") ||
+    else if (is_case(&r, "host.memory.copy") || is_case(&r, "host.memory.dependent") ||
+             is_case(&r, "host.memory.cow") || is_case(&r, "host.memory.shared") ||
+             is_case(&r, "host.memory.refault") ||
+             is_case(&r, "host.memory.first-touch") || is_case(&r, "host.memory.mapping") ||
              is_case(&r, "host.memory.random") || is_case(&r, "host.memory.page-stride"))
         memory_run(&r, page_size);
     else if (is_case(&r, "host.vm.open") || is_case(&r, "host.vm.create") ||

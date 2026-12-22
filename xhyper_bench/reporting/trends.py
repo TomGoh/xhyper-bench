@@ -194,7 +194,7 @@ def _index_plans(ordered):
             drifts[pid] = plan.drifts
 
         observed = defaultdict(list)
-        for signature, row in classify_observations(snap):
+        for signature, row in classify_observations(snap, path):
             if "outside_authorized_first_attempts" not in row["exclusions"]:
                 observed[row["slot_id"], row["metric_id"]].append((signature, row))
         protocols = {op["slot_id"]: op["adapter_protocol"] for op in snap.get("operations", [])

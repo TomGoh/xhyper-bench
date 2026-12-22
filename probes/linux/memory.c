@@ -1,5 +1,6 @@
 #include "probe.h"
 #include <sys/mman.h>
+#include <unistd.h>
 
 static void mapping(struct run *r, size_t bytes, size_t page_size)
 {
@@ -83,11 +84,115 @@ static void mmap_batch(struct run *r, size_t bytes)
 }
 #endif
 
+/* One result describes the same amount of work in every timed sample. */
+static void ordinary(void *address, size_t bytes)
+{
+    CHECK(madvise(address, bytes, MADV_NOHUGEPAGE));
+}
+
+static void store_sample(struct run *r, unsigned i, uint64_t start, uint64_t end)
+{
+    if (i < r->args[1]) return;
+    r->samples[i - r->args[1]][0] = end - start;
+    window_start(i - r->args[1], 0, start);
+}
+
+static void copy_bandwidth(struct run *r, size_t bytes)
+{
+    unsigned passes = r->args[4];
+    if (r->nargs != 5 || !passes || passes > 64 || bytes * passes > (256UL << 20))
+        errx(1, "copy budget");
+    unsigned char *src = allocate(bytes), *dst = allocate(bytes);
+    ordinary(src, bytes);
+    ordinary(dst, bytes);
+    for (size_t j = 0; j < bytes; j++) src[j] = (unsigned char)(j * 73 + 19);
+    memset(dst, 0, bytes);
+    r->work = bytes * passes;
+    for (unsigned i = 0; i < r->args[1] + r->args[2]; i++) {
+        /* A fresh sentinel in every page makes a skipped copy observable. */
+        for (size_t j = 0; j < bytes; j += 4096) dst[j] ^= 1;
+        uint64_t start = now_ns();
+        for (unsigned p = 0; p < passes; p++) {
+            memcpy(dst, src, bytes);
+            __asm__ volatile("" : : "r"(dst) : "memory");
+        }
+        store_sample(r, i, start, now_ns());
+        uint64_t sum = 0;
+        for (size_t j = 0; j < bytes; j++) {
+            if (dst[j] != (unsigned char)(j * 73 + 19)) errx(1, "copy mismatch");
+            sum += dst[j] * (1 + (j & 255));
+        }
+        r->checksum = sum;
+    }
+    CHECK(munmap(src, bytes));
+    CHECK(munmap(dst, bytes));
+}
+
+/* Same memfd backing, two views. Private writes must leave the source intact.
+ * Refault is an explicit, local discard; it does not claim system-wide reclaim. */
+static void page_work(struct run *r, size_t bytes, size_t page_size)
+{
+    if (r->nargs != 4 || bytes % page_size) errx(1, "page work arguments");
+    int discard = is_case(r, "host.memory.refault");
+    int shared = is_case(r, "host.memory.shared");
+    int fd = -1;
+    unsigned char *base;
+    if (discard) {
+        base = allocate(bytes);
+    } else {
+        fd = memfd_create("xhb-views", MFD_CLOEXEC);
+        CHECK(fd);
+        CHECK(ftruncate(fd, bytes));
+        base = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (base == MAP_FAILED) err(1, "shared source");
+    }
+    ordinary(base, bytes);
+    memset(base, 0x52, bytes);
+    r->work = bytes / page_size;
+    for (unsigned i = 0; i < r->args[1] + r->args[2]; i++) {
+        unsigned char *view = base;
+        if (discard) {
+            CHECK(madvise(base, bytes, MADV_DONTNEED));
+        } else {
+            view = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                        shared ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+            if (view == MAP_FAILED) err(1, "second mapping");
+            ordinary(view, bytes);
+            for (size_t j = 0; j < bytes; j += page_size)
+                if (((volatile unsigned char *)view)[j] != 0x52) errx(1, "prefault");
+        }
+        volatile unsigned char *pages = view;
+        uint64_t start = now_ns();
+        for (size_t j = 0; j < bytes; j += page_size) pages[j] = 0xa5;
+        store_sample(r, i, start, now_ns());
+        uint64_t sum = 0;
+        for (size_t j = 0; j < bytes; j += page_size) {
+            if (pages[j] != 0xa5 || pages[j + 1] != (discard ? 0 : 0x52) ||
+                base[j] != (shared || discard ? 0xa5 : 0x52)) errx(1, "page contents");
+            sum += pages[j];
+            if (shared) base[j] = 0x52;
+        }
+        r->checksum = sum;
+        if (!discard) CHECK(munmap(view, bytes));
+    }
+    CHECK(munmap(base, bytes));
+    if (fd >= 0) CHECK(close(fd));
+}
+
 void memory_run(struct run *r, size_t page_size)
 {
     if (r->args[3] < 64 || r->args[3] > 131072)
         errx(1, "size_kib outside 64..131072");
     size_t bytes = r->args[3] * 1024UL;
+    int dependent = is_case(r, "host.memory.dependent");
+    int copy = is_case(r, "host.memory.copy");
+    int pages = is_case(r, "host.memory.cow") || is_case(r, "host.memory.shared") ||
+                is_case(r, "host.memory.refault");
+    if ((dependent || copy || pages) && (bytes > (32UL << 20) ||
+        r->args[1] > 8 || r->args[2] > 256 || (bytes & (bytes-1))))
+        errx(1, "memory work budget");
+    if (copy) return copy_bandwidth(r, bytes);
+    if (pages) return page_work(r, bytes, page_size);
 #ifdef XHB_NODE
     if (is_case(r, "host.memory.mmap-batch")) {
         if (bytes % page_size) errx(1, "unaligned mapping");
@@ -101,23 +206,26 @@ void memory_run(struct run *r, size_t page_size)
         return;
     }
 
-    int random = is_case(r, "host.memory.random");
+    int random = dependent || is_case(r, "host.memory.random");
     unsigned stride = random ? 64 : r->args[4];
     if (r->nargs != 5 || !r->args[4] ||
         (stride != 64 && stride != 4096 && stride != 65536 && stride != 2097152) ||
         bytes % stride || bytes / stride < 16)
         errx(1, "invalid chain parameters");
     uint32_t *next = allocate(bytes);
+    if (dependent) ordinary(next, bytes);
     make_cycle(next, bytes, stride, random ? r->args[4] : 0);
     const size_t nodes = bytes / stride;
     size_t accesses = nodes * ((65536 + nodes - 1) / nodes);
     unsigned cursor = 0;
     for (size_t i = 0; i < nodes; i++) {
         cursor = next[cursor];
-        if (cursor >= bytes / sizeof(*next) || (cursor == 0) != (i + 1 == nodes))
+        if (dependent) r->checksum += cursor;
+        if (cursor >= bytes / sizeof(*next) || cursor % (stride / sizeof(*next)) || (cursor == 0) != (i + 1 == nodes))
             errx(1, "broken cycle");
     }
     /* One dependent load per access. Traverse only whole cycles. */
+    if (dependent) r->work = accesses;
     const volatile uint32_t *chain = next;
     for (unsigned i = 0; i < r->args[1] + r->args[2]; i++) {
         uint64_t start = now_ns();

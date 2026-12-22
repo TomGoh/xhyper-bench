@@ -115,6 +115,28 @@ def pin_result(raw, name, params):
             raise ValueError("invalid worker status")
         if not w["setup"] and not start <= w["start"] < w["end"] <= end:
             raise ValueError("request outside window")
+    if "vmpin_before_kib" in data or "vmpin_after_kib" in data:
+        a, b = data["vmpin_before_kib"], data["vmpin_after_kib"]
+        if not _uint(a) or not _uint(b):
+            return dict(result, status="residual_unknown")
+        result["vmpin_delta_kib"] = b - a
+        # VmPin is process-wide. Do not sum the two observations of a shared pair.
+        if any("held_kib" in w for w in workers):
+            held = [w["held_kib"] for w in workers]
+            if any(type(v) is not int or v < -1 for v in held):
+                raise ValueError("invalid held memory accounting")
+            result["held_delta_kib"] = [v - a if v >= 0 else None for v in held]
+        if b != a:
+            return dict(result, status="pin_residual")
+        for w in workers:
+            if not w["pin"] and (not _uint(w["release_start"]) or not _uint(w["release_end"])
+                    or not w["end"] <= w["release_start"] < w["release_end"] <= end):
+                raise ValueError("invalid release interval")
+        if all(not w["pin"] for w in workers):
+            if min(w["release_start"] for w in workers) < max(w["end"] for w in workers):
+                raise ValueError("missing simultaneous ownership")
+            result["pin_ns"] = [w["end"] - w["start"] for w in workers]
+            result["release_ns"] = [w["release_end"] - w["release_start"] for w in workers]
     if any(not w["pin"] and w["release"] for w in workers):
         return dict(result, status="release_failed")
     if any(w["setup"] for w in workers):
@@ -201,3 +223,41 @@ def evaluate(raw, name, params, role, mode, cpu, mib, *, evidence=None):
     if all(v is None for v in values.values()):
         raise UnverifiedWindows("no verified metric")
     return {k.replace("host.", role + ".", 1): v for k, v in values.items()}, counts
+
+
+def migration_result(raw, params):
+    """只有不同目的节点、非空迁移请求、逐页成功状态和位置读回可证明普通迁移。"""
+    data = object_json(raw["output"])
+    args = probes.validate(probes.MOVE, params)
+    pages, target = args["pages"], args["target_node"]
+    if (data["case"] != probes.MOVE or data["version"] != 1 or not _uint(data["version"])
+            or data["args"] != list(args.values()) or not all(map(_uint, data["args"]))
+            or not _uint(data["page_size"]) or data["page_size"] not in (4096, 16384, 65536)
+            or not all(type(data[k]) is int for k in ("pre", "rc", "post"))
+            or not all(type(data[k]) is bool for k in ("requested", "verified"))
+            or not _uint(data["elapsed_ns"])):
+        raise ValueError("invalid migration receipt")
+    for field in ("before", "moved", "after"):
+        states = data[field]
+        if not isinstance(states, list) or len(states) != pages or any(type(v) is not int for v in states):
+            raise ValueError("incomplete page status")
+    valid_source = data["pre"] == 0 and all(v >= 0 and v != target for v in data["before"])
+    if data["requested"] != valid_source:
+        raise ValueError("inconsistent destination")
+    result = dict(api_completed=False, migration_triggered=None, retry_triggered=None, pages=pages)
+    unavailable = (-38, -1, -13, -19, -95)
+    if not data["verified"]:
+        return dict(result, status="verification_failed")
+    if not valid_source:
+        return dict(result, status="query_failed" if data["pre"] and data["pre"] not in unavailable
+                    else "setup_unavailable")
+    if data["rc"] in unavailable:
+        return dict(result, status="setup_unavailable")
+    if data["rc"] or data["post"] or any(v != target for v in data["moved"] + data["after"]):
+        return dict(result, status="move_failed" if data["rc"] else "move_unverified")
+    ((start,),) = raw["starts"]
+    if not _uint(start) or not data["elapsed_ns"]:
+        raise ValueError("missing migration clock")
+    _bounds(raw["host"], start, start + data["elapsed_ns"])
+    return dict(status="migration_verified", api_completed=True, migration_triggered=True,
+                retry_triggered=None, pages=pages, elapsed_ns=data["elapsed_ns"])
