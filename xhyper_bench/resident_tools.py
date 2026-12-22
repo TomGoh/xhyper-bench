@@ -222,6 +222,10 @@ def register(registry, *, state_root, inventory=None):
             registry.cases[key,1]=case
 
 
+    from xhyper_bench.suite.catalog import compose
+    registry.suites["installed.all",1]=compose(["installed"])["cases"]
+
+
 def audit(snap, directory):
     """Recheck the measured command, its owner, time bounds, output and every point."""
     bad={}

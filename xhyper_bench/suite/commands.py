@@ -15,6 +15,9 @@ def add(sub):
     make.add_argument("--repeats",type=int,default=1)
     make.add_argument("--pages",choices=("default","base"),default="base")
     make.add_argument("--out",type=Path,required=True)
+    gl=cmd.add_parser("check-gl",help="replay the two fixed glmark2 scenes from local output")
+    gl.add_argument("validation",type=Path)
+    gl.add_argument("measurement",type=Path)
     analyze=cmd.add_parser("analyze")
     analyze.add_argument("directory",type=Path)
 
@@ -27,6 +30,10 @@ def dispatch(args):
         with args.out.open("xb") as f:
             f.write(encoded(author))
         return dict(cases=len(author["cases"]),rounds=len(author["blocks"]),out=str(args.out))
+    if args.action=="check-gl":
+        from .external import glmark
+        return dict(scope="offline_output_only",values=glmark(
+            args.validation.read_text(),args.measurement.read_text()))
     from .adapter import checked
     snap=read_snapshot(args.directory)
     general=report([args.directory])["plans"][0]

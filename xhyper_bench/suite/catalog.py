@@ -16,10 +16,13 @@ FIELD = {
 }
 PLACEMENTS = {"same": (2,2), "within": (2,1), "across": (2,5), "reverse": (5,2)}
 EXTRA = {
+    "coremark": ["coremark"],
+    "netperf": ["netperf"],
     "fio": ["fio-read","fio-write","fio-seq"],
     "fs-mark": ["fs-mark"],
     "iperf3": ["iperf3"],
     "graphics": ["egl"],
+    "glmark2": ["glmark2"],
     "media": ["video", "audio"],
 }
 
@@ -42,7 +45,7 @@ def catalog():
                     continue
                 result[group].append(f"field.{role}.{name}")
         for group,names in EXTRA.items():
-            if group == "media" and role!="guest":
+            if group in ("media","glmark2") and role!="guest":
                 continue
             result[group].extend(f"external.{role}.{name}" for name in names)
     result["smoke"] = ["field.host.copy","field.guest.pulse","field.host.lifecycle"]

@@ -29,7 +29,10 @@
             "suite-fio",
             "suite-fs_mark",
             "suite-iperf3",
-            "suite-render"
+            "suite-render",
+            "suite-netserver-pair",
+            "suite-netperf",
+            "suite-coremark"
           ]
         },
         "guest": {
@@ -56,7 +59,11 @@
             "suite-fs_mark",
             "suite-iperf3",
             "suite-render",
-            "suite-ffmpeg"
+            "suite-netserver-pair",
+            "suite-netperf",
+            "suite-coremark",
+            "suite-ffmpeg",
+            "suite-glmark2"
           ]
         }
       }
@@ -64,7 +71,7 @@
   },
   "artifact_sets": {
     "installed": {
-      "sha256": "5143b72cd15796a910dcf6d1b5caebb9f20db28be62f19430b86adb8374da56a",
+      "sha256": "3ac0d6e853cc8d450507ae92d15ea26f73a8ae120a9c8045d59addbc69880f6a",
       "components": {
         "xhyper": "79580a17ebcd5a02837251de9a1a244d93aa0339fd7a63f427cebbb6c4bd5ead",
         "manager": "b8882339eb84290c7b50c16cc420641d2f591640493923b2e0611f5ad7ee87ec",
@@ -100,6 +107,11 @@
         "tool_schbench": "6feb156bb88639e719d7fbb17aead5e58d31d62825166e25e6661eba6787fe9b",
         "tool_stream": "bc89c547d2eeceafa9e4495f34866e98df2744d1b70387e98284012b52a85069",
         "tool_whetstone_double": "0a5a45fbd4f83e02d23d36b0948480146974648aba9a99fe1d8eec9f2e9c2332",
+        "tool_coremark": "907338f5e7bdc301ff29faf71f96f2e78cb326a6fe68c2a6d6c0a684f42695f8",
+        "tool_netperf": "195cb012d4d5bb84640102c20988b45fa4027ea106f8382b82b45af43812df59",
+        "tool_netserver_pair": "c6b2b4a0f99e13c2b5aea102328e691210e97105791b3ca2b2c805a05ce69376",
+        "tool_glmark2": "8a11b43f54644656694c9c29179cbb78d440575dbdea0aaa5618f8d1a30cc106",
+        "gl_assets": "2ccf5d73a9aeb18cf0643bbd6fc66e6f1207227bd362c7a2e63ef24db6acdece",
         "data_link": "1d7860513bc8fc4e3bd13d50a04d830565ceccf533f35982ff12d50b6799448d",
         "field_probe": "d6576c417a9422f06e96b7e58b5f49c03bf054ac44ca268d37234f4a1a5a75af",
         "tool_fio": "b96fc797f505aa7bb01acf3305cce7ae31cae7e9488d1b6d61d70504d2f18262",

@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "scenario": "android.installed-tools",
+  "analysis_set": "diagnostic",
+  "pairing": "paired",
+  "order_seed": 13,
+  "max_attempts_per_slot": 1,
+  "blocks": [
+    {
+      "block_id": "round0",
+      "variant_order": [
+        "installed"
+      ]
+    }
+  ],
+  "variants": {
+    "installed": {
+      "target": "tablet",
+      "artifact_set": "installed",
+      "variant_conditions": {
+        "host.mode": "resident",
+        "guest.mode": "resident"
+      }
+    }
+  },
+  "suite": {
+    "suite_id": "resident.mixed",
+    "suite_version": 1
+  }
+}

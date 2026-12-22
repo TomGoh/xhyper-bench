@@ -75,3 +75,33 @@ class SuiteTests(unittest.TestCase):
         d.gateway=" via 192.0.2.10"
         with self.assertRaises(ValueError):
             link_identity(d,state)
+
+    def test_iperf_repeated_banner_does_not_permit_other_duplicate_keys(self):
+        c={"host_data_ip":"192.0.2.1","guest_data_ip":"192.0.2.2"}
+        sample='{"start":{"connected":[{"local_host":"192.0.2.1","remote_host":"192.0.2.2"}],"target_bitrate":16000000,"target_bitrate":16000000}}'
+        r=external.clean_network(sample,"host",c)
+        self.assertEqual(r["start"]["connected"][0]["remote_host"],"guest")
+        with self.assertRaises(ValueError):
+            external.clean_network(sample.replace('16000000','1',1),"host",c)
+        with self.assertRaises(ValueError):
+            external.clean_network(sample.replace("target_bitrate","bytes"),"host",c)
+
+    def test_iperf_requires_two_consistent_receivers(self):
+        work=dict(protocol="TCP",num_streams=1,reverse=0,bidir=0,omit=0,duration=2,
+                  blksize=32768,target_bitrate=16000000,bytes=0)
+        def r(local,remote,a,b):
+            return dict(start=dict(version="iperf 3.18",test_start=work,connected=[
+                dict(local_host=local,remote_host=remote,local_port=a,remote_port=b)]),
+                end=dict(sum_sent=dict(bytes=4000000,bits_per_second=16000000,seconds=2),
+                         sum_received=dict(bytes=4000000,bits_per_second=16000000,seconds=2)))
+        a,b=r("host","guest",55001,39735),r("guest","host",39735,55001)
+        self.assertEqual(external.iperf(a,b,"host")["receive_bps"],16000000)
+        b["end"]["sum_received"]["bytes"]-=1
+        with self.assertRaises(ValueError):
+            external.iperf(a,b,"host")
+
+    def test_short_calculation_never_scored(self):
+        with self.assertRaises(ValueError):
+            external.coremark("CoreMark 1.0")
+        with self.assertRaises(ValueError):
+            external.glmark("", "glmark2 2023.01")

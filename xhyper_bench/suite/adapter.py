@@ -43,7 +43,7 @@ class Adapter(AndroidAdapter):
             if (slot["profiles"]["guest"]["id"]!="guest.v10" or slot["profiles"]["host"]["id"]!="android.n80"
                     or not 60<=slot["timeout_s"]<=360):
                 raise PlanError("unverified pair or time budget")
-            if (slot["case_id"].endswith((".tcp",".iperf3"))
+            if (slot["case_id"].endswith((".tcp",".iperf3",".netperf"))
                     and "data_link" not in slot["artifact"]["components"]):
                 raise PlanError("dedicated data route binding required")
             if slot["case_id"].startswith("field."):
