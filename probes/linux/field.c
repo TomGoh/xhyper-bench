@@ -139,7 +139,7 @@ static void exercise(const char *op, unsigned a)
 }
 
 struct computation {
-    unsigned cpu, floating;
+    unsigned cpu, floating, slot;
     uint64_t output,cpu_ns;
     pthread_barrier_t *ready;
 };
@@ -148,6 +148,7 @@ static void *compute(void *arg)
     struct computation *p=arg;
     pin_cpu(p->cpu);
     struct timespec a,b;
+    task_point(p->slot,0);
     pthread_barrier_wait(p->ready);
     CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&a));
     if (p->floating) {
@@ -161,6 +162,7 @@ static void *compute(void *arg)
         p->output=x;
     }
     CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&b));
+    task_point(p->slot,1);
     p->cpu_ns=(b.tv_sec-a.tv_sec)*NS+b.tv_nsec-a.tv_nsec;
     if (sched_getcpu()!=(int)p->cpu) errx(2,"thread cpu");
     return NULL;
@@ -174,7 +176,7 @@ static void parallel(unsigned cpu,unsigned n,unsigned fp)
     struct computation jobs[4];
     if (pthread_barrier_init(&gate,NULL,n+1)) errx(2,"gate");
     for (unsigned i=0;i<n;i++) {
-        jobs[i]=(struct computation){.cpu=cpu+i,.floating=fp,.ready=&gate};
+        jobs[i]=(struct computation){.cpu=cpu+i,.floating=fp,.slot=i+1,.ready=&gate};
         if (pthread_create(&threads[i],NULL,compute,&jobs[i])) errx(2,"worker");
     }
     ticks[0]=now_ns();
@@ -228,6 +230,30 @@ static void primitive(const char *op,unsigned n)
     work=n;
 }
 
+/* Each timestamp ends a verified exchange or timer read, after warmup. */
+void field_event_tick(uint64_t stamp, int initial)
+{
+    if (!initial && steps == MAX_STEPS) errx(2, "event budget");
+    ticks[initial ? 0 : ++steps] = stamp;
+}
+
+static void repeated(unsigned passes)
+{
+    if (!area || dropped || !dirty || !passes || passes > 1024 || length > 64*MIB)
+        errx(2, "resident page budget");
+    volatile unsigned char *p = area;
+    for (unsigned n = 0; n < passes; n++) {
+        for (size_t i = 0; i < length; i += page)
+            p[i] = (unsigned char)(1 + (i % MIB) / page % 251);
+        mark();
+    }
+    work = (length / page) * passes;
+    for (size_t i = 0; i < length; i += page) {
+        if (p[i] != 1 + (i % MIB) / page % 251) errx(2, "resident content");
+        checksum += p[i];
+    }
+}
+
 static void event(const char *op,unsigned cpu,unsigned peer,unsigned repetitions)
 {
     int timer=!strcmp(op,"timer");
@@ -247,7 +273,8 @@ static void event(const char *op,unsigned cpu,unsigned peer,unsigned repetitions
         ipc_run(&local);
         ipc_extra_end(active);
     }
-    mark();
+    if (steps != repetitions) errx(2, "incomplete exchanges");
+    printf(",\"progress_version\":2");
     work=repetitions;
     printf(",\"events\":[");
     for (unsigned i=0;i<repetitions;i++)
@@ -359,6 +386,7 @@ static void perform(const char *op,unsigned cpu,unsigned a,unsigned b)
         area=NULL;
         mark();
     } else if (!strcmp(op,"copy") || !strcmp(op,"chain")) exercise(op,a);
+    else if (!strcmp(op,"repeat")) repeated(a);
     else if (!strcmp(op,"compute")) parallel(cpu,a,b);
     else if (!strcmp(op,"syscall") || !strcmp(op,"fork") || !strcmp(op,"thread")) primitive(op,a);
     else if (!strcmp(op,"futex") || !strcmp(op,"pipe") || !strcmp(op,"pipebusy") || !strcmp(op,"futexbusy") || !strcmp(op,"timer")) event(op,cpu,a,b);
@@ -403,6 +431,7 @@ int field_run(unsigned seconds)
         memset(ticks,0,sizeof(ticks));
         steps=0;checksum=work=0;
         long rss=rss_kib();
+        task_point(0,0);
         uint64_t target=0;
         if (getenv("XHB_ARMED")) {
             printf("ARMED %u %lld\n",id,(long long)now_ns());
@@ -430,6 +459,10 @@ int field_run(unsigned seconds)
         perform(op,cpu,a,b);
         uint64_t used=cpu_time()-start;
         count_end();
+        task_point(0,1);
+        unsigned workers = !strcmp(op,"compute") ? a :
+            (!strncmp(op,"pipe",4) || !strncmp(op,"futex",5)) ? (strstr(op,"busy") ? 2 : 1) : 0;
+        task_emit(1+workers);
         CHECK(getrusage(RUSAGE_SELF,&last));
         long long end_wait=wait_ns();
         if (sched_getcpu()!=(int)cpu) errx(2,"cpu");

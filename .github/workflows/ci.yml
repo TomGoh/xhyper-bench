@@ -64,6 +64,9 @@ jobs:
 
           .venv/bin/xhyper-bench --plugin builtin:installed plan examples/android/installed-tools.json \
             --inventory examples/android/installed-tools.inventory.example.json --out "$RUNNER_TEMP/installed-tools.json"
+          .venv/bin/xhyper-bench suite compose all --out "$RUNNER_TEMP/suite-author.json"
+          .venv/bin/xhyper-bench --plugin builtin:suite plan "$RUNNER_TEMP/suite-author.json" \
+            --inventory examples/android/suite.inventory.example.json --out "$RUNNER_TEMP/suite.json"
 
       - name: Replay D52 kernel matrix and reverse interference with local nodes
         working-directory: ${{ runner.temp }}

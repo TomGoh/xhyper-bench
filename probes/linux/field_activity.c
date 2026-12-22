@@ -20,6 +20,7 @@ static unsigned actual[2];
 
 void ipc_usage(int side, int done)
 {
+    if (side == 1) task_point(1, done);
     CHECK(getrusage(RUSAGE_THREAD,done ? &end[side] : &begin[side]));
     if (done) actual[side]=sched_getcpu();
 }
@@ -28,6 +29,7 @@ static void *runnable(void *arg)
 {
     (void)arg;
     pin_cpu(requested);
+    task_point(2,0);
     struct timespec a,b;
     CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&a));
     uint64_t until=now_ns()+6000000000ULL;
@@ -35,6 +37,7 @@ static void *runnable(void *arg)
     while (!atomic_load_explicit(&finish,memory_order_relaxed) && now_ns()<until)
         for (int i=0;i<2048;i++) __asm__ volatile("" ::: "memory");
     CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&b));
+    task_point(2,1);
     helper_ns=(b.tv_sec-a.tv_sec)*1000000000ULL+b.tv_nsec-a.tv_nsec;
     return NULL;
 }

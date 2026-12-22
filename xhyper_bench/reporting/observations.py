@@ -339,6 +339,9 @@ def classify_observations(snapshot, directory=None):
     if any(s.get("adapter") == "android" for s in slots.values()):
         from ..android.replay import audit
         invalid = audit(snapshot, directory)
+    if any(s.get("adapter") == "resident-suite" for s in slots.values()):
+        from ..suite.adapter import audit as check_suite
+        invalid.update(check_suite(snapshot, directory))
     if any(s.get("adapter") == "installed" for s in slots.values()):
         from ..resident_tools import audit as check_installed
         invalid.update(check_installed(snapshot, directory))

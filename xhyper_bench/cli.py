@@ -23,6 +23,8 @@ def _arguments(argv):
     parser.add_argument("--state-root", type=Path, default=Path(".xhyper-bench"),
                         help="shared controller ledger and receiver directory")
     def plugin(name):
+        if name == "builtin:suite":
+            return Path(__file__).with_name("suite_plugin.py")
         if name == "builtin:installed":
             return Path(__file__).with_name("resident_tools.py")
         if name == "builtin:android":
@@ -31,10 +33,12 @@ def _arguments(argv):
             return Path(__file__).with_name("qemu") / "plugin.py"
         return Path(name)
     parser.add_argument("--plugin", type=plugin, action="append", default=[],
-                        help="trusted Python extension file or builtin:qemu, builtin:android or builtin:installed (repeatable)")
+                        help="trusted Python extension file or builtin:qemu, builtin:android or builtin:installed or builtin:suite (repeatable)")
     parser.add_argument("--strict-plugins", action="store_true",
                         help="refuse to run or resume when plugin file bytes differ from frozen plan")
     sub = parser.add_subparsers(dest="command", required=True)
+    from .suite import commands
+    commands.add(sub)
     plan = sub.add_parser("plan", help="resolve an experiment without accessing any target")
     plan.add_argument("input", type=Path)
     plan.add_argument("--inventory", type=Path, required=True)
@@ -85,6 +89,9 @@ def _adapters(args, plan):
 
 def dispatch(args):
     """根据子命令选择唯一的操作，并返回可序列化结果或 Markdown 文本。"""
+    if args.command == "suite":
+        from .suite import commands
+        return commands.dispatch(args)
     if args.command == "report":
         from .reporting import report
         return report(args.directories, args.reference)

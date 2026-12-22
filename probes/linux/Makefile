@@ -22,6 +22,6 @@ xhb-node: $(SOURCES) node.c pin.c probe.h FORCE
 		$(SOURCES) node.c pin.c -o $@ $(LDFLAGS) -pthread
 
 # Fixed operations over a private stdio connection. No shell command channel.
-xhb-field: $(SOURCES) field.c field_io.c field_perf.c field_activity.c probe.h FORCE
+xhb-field: $(SOURCES) field.c field_io.c field_perf.c field_activity.c field_threads.c probe.h FORCE
 	$(CC) $(CPPFLAGS) -DXHB_FIELD -D_GNU_SOURCE $(CFLAGS) -ffp-contract=off -std=gnu11 -Wall -Wextra -Werror \
-		$(SOURCES) field.c field_io.c field_perf.c field_activity.c -o $@ $(LDFLAGS) -pthread
+		$(SOURCES) field.c field_io.c field_perf.c field_activity.c field_threads.c -o $@ $(LDFLAGS) -pthread

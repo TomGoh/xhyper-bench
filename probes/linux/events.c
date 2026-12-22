@@ -75,9 +75,15 @@ void ipc_run(struct run *r)
     receive(&p, p.reply[0], 1);
     for (unsigned n = 1; n <= p.rounds; n++) {
         uint64_t start = now_ns();
+#ifdef XHB_FIELD
+        if (n == r->args[1] + 1) field_event_tick(start, 1);
+#endif
         send_token(&p, p.request[1], 2 * n);
         receive(&p, p.reply[0], 2 * n + 1);
         uint64_t elapsed = now_ns() - start;
+#ifdef XHB_FIELD
+        if (n > r->args[1]) field_event_tick(start + elapsed, 0);
+#endif
         if (n > r->args[1]) r->samples[n - 1 - r->args[1]][0] = elapsed;
     }
     if (pthread_join(thread, NULL)) errx(1, "cannot join responder");
@@ -114,6 +120,9 @@ void timer_run(struct run *r)
             r->samples[i - r->args[1]][0] = actual - deadline;
             r->samples[i - r->args[1]][1] = count - 1;
         }
+#ifdef XHB_FIELD
+        if (i + 1 >= r->args[1]) field_event_tick(actual, i + 1 == r->args[1]);
+#endif
         deadline += count * period;
     }
     CHECK(close(fd));

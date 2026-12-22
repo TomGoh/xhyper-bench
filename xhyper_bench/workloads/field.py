@@ -45,6 +45,8 @@ def evaluate(reply, spec, state, pid):
         next_state.update(dirty=True,dropped=False,prepared=False)
         count=mib//2 if dropped else mib
         work,check,unit=count*256,mib*per_mib,"pages"
+    elif op=="repeat" and 0<mib<=64 and dirty and not dropped and 1<=a<=1024:
+        count,work,check,unit=a,a*mib*256,mib*per_mib,"page_visits"
     elif op=="drop" and mib and dirty and not dropped and state["policy"]<2:
         work,unit=mib*MIB//2,"bytes"
         next_state["dropped"]=True
@@ -110,9 +112,15 @@ def evaluate(reply, spec, state, pid):
         count,work,check,unit=a,a,a,"creates"
     elif op in ("pipe","futex","timer","pipebusy","futexbusy") and 100<=b<=4096:
         work,unit=b,"events"
+        if "progress_version" in reply:
+            if reply["progress_version"]!=2:
+                raise ValueError("unknown event progress")
+            count=b
         rows=reply["events"]
         if len(rows)!=b or any(len(r)!=2 or not all(map(_uint,r)) for r in rows):
             raise ValueError("incomplete events")
+        if count==b and op!="timer" and any(row[0]>end-begin for row,begin,end in zip(rows,ticks,ticks[1:])):
+            raise ValueError("event outside progress interval")
         if "switches" in reply or op.endswith("busy"):
             workers=reply["switches"]
             if ([w[0] for w in workers]!=[cpu,a] or any(len(w)!=3 or not all(map(_uint,w)) for w in workers)

@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "scenario": "android.installed-tools",
+  "analysis_set": "diagnostic",
+  "pairing": "paired",
+  "order_seed": 13,
+  "max_attempts_per_slot": 1,
+  "cases": [
+    {
+      "case_id": "field.host.copy",
+      "case_version": 1,
+      "instance_id": "field.host.copy.across",
+      "parameters": {
+        "cpu": 2,
+        "peer_cpu": 5,
+        "policy": 1
+      }
+    },
+    {
+      "case_id": "field.guest.pulse",
+      "case_version": 1,
+      "instance_id": "field.guest.pulse.across",
+      "parameters": {
+        "cpu": 5,
+        "peer_cpu": 2,
+        "policy": 1
+      }
+    },
+    {
+      "case_id": "field.host.lifecycle",
+      "case_version": 1,
+      "instance_id": "field.host.lifecycle.across",
+      "parameters": {
+        "cpu": 2,
+        "peer_cpu": 5,
+        "policy": 1
+      }
+    },
+    {
+      "case_id": "field.guest.futex-memory",
+      "case_version": 1,
+      "instance_id": "field.guest.futex-memory.across",
+      "parameters": {
+        "cpu": 5,
+        "peer_cpu": 2,
+        "policy": 1
+      }
+    },
+    {
+      "case_id": "field.host.storage-memory",
+      "case_version": 1,
+      "instance_id": "field.host.storage-memory.across",
+      "parameters": {
+        "cpu": 2,
+        "peer_cpu": 5,
+        "policy": 1
+      }
+    },
+    {
+      "case_id": "external.host.fio-read",
+      "case_version": 1,
+      "instance_id": "external.host.fio-read.across",
+      "parameters": {
+        "cpu": 2,
+        "peer_cpu": 5
+      }
+    },
+    {
+      "case_id": "external.host.fio-write",
+      "case_version": 1,
+      "instance_id": "external.host.fio-write.across",
+      "parameters": {
+        "cpu": 2,
+        "peer_cpu": 5
+      }
+    },
+    {
+      "case_id": "external.host.fio-seq",
+      "case_version": 1,
+      "instance_id": "external.host.fio-seq.across",
+      "parameters": {
+        "cpu": 2,
+        "peer_cpu": 5
+      }
+    },
+    {
+      "case_id": "external.guest.fio-read",
+      "case_version": 1,
+      "instance_id": "external.guest.fio-read.across",
+      "parameters": {
+        "cpu": 5,
+        "peer_cpu": 2
+      }
+    },
+    {
+      "case_id": "external.guest.fio-write",
+      "case_version": 1,
+      "instance_id": "external.guest.fio-write.across",
+      "parameters": {
+        "cpu": 5,
+        "peer_cpu": 2
+      }
+    },
+    {
+      "case_id": "external.guest.fio-seq",
+      "case_version": 1,
+      "instance_id": "external.guest.fio-seq.across",
+      "parameters": {
+        "cpu": 5,
+        "peer_cpu": 2
+      }
+    },
+    {
+      "case_id": "external.host.iperf3",
+      "case_version": 1,
+      "instance_id": "external.host.iperf3.across",
+      "parameters": {
+        "cpu": 2,
+        "peer_cpu": 5
+      }
+    },
+    {
+      "case_id": "external.guest.iperf3",
+      "case_version": 1,
+      "instance_id": "external.guest.iperf3.across",
+      "parameters": {
+        "cpu": 5,
+        "peer_cpu": 2
+      }
+    }
+  ],
+  "blocks": [
+    {
+      "block_id": "round0",
+      "variant_order": [
+        "installed"
+      ]
+    }
+  ],
+  "variants": {
+    "installed": {
+      "target": "tablet",
+      "artifact_set": "installed",
+      "variant_conditions": {
+        "host.mode": "resident",
+        "guest.mode": "resident"
+      }
+    }
+  }
+}

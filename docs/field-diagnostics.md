@@ -43,3 +43,15 @@ python -m xhyper_bench.reporting.field session.json
 前后台按实际调度组分层。应用焦点、crosvm 主线程与 vCPU 线程可能不同。只有亲和性固定、前后运行 CPU 一致且迁核计数不增加时，才记录对应宿主逻辑 CPU。vCPU 等待与 Guest 内任务等待分列。采样区间覆盖控制开销，内核态时间不等于虚拟化层开销。
 
 对短路径保留各轮分布、均值、中位数和尾部，避免按最小值判定。P95 和 P99 至少需要 100 和 500 次。记录 CPU 周期、指令及启用与实际运行时长，缺失或复用时不推算速率。缺少频率、深空闲、片上互联与内存控制器证据时不能将差异归因于某一硬件路径。
+
+## 通过公开套件执行
+
+`builtin:suite` 已包含 installed，使用原有账本及执行协议。现场程序可以按下列步骤选项和生成冻结计划。公开示例只有虚构摘要，仅供规划。目标真实身份、绝对截止、工具路径、数据端点和认证只进入私有清单。仅在有授权的设备上用真实清单重新生成计划。
+
+```sh
+xhyper-bench suite list
+xhyper-bench suite compose field.host.copy field.guest.futex-memory --placement same --placement across --out chosen.json
+xhyper-bench --plugin builtin:suite plan chosen.json --inventory examples/android/suite.inventory.example.json --out frozen.json
+```
+
+运行时依次使用同一 --state-root 的 inspect、run、resume、export，再用 report 和 suite analyze 读取独立导出。诊断计划每格最多尝试一次。套件为 field、installed、external、mixed、memory、compute、concurrent、network、storage、scheduling、graphics 或 media，另可单独选择第三方工具。通过 suite list 查看具体成员。新现场协议从已部署的 xhb-field 接收参与线程及每个唤醒的进度，仍可通过原复算器读取历史收据。

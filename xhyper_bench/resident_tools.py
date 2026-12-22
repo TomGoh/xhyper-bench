@@ -98,6 +98,8 @@ class SuiteAdapter(AndroidAdapter):
         if plan["analysis_set"]!="diagnostic" or plan["scenario"]!=SCENE:
             raise PlanError("diagnostic suite only")
         for slot in plan["slots"]:
+            if slot["adapter"]!="installed":
+                continue
             role,_,_,argv=resolve(slot)
             if (slot["profiles"]["guest"]["id"]!="guest.v10" or slot["profiles"]["host"]["id"]!="android.n80"
                     or slot["case_id"].split(".")[1]!=role or slot["parameters"]["cpu"]>=8
