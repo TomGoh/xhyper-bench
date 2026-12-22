@@ -71,8 +71,10 @@ def sequence(bundle, *, captured=False):
     launch = display.get("window_launch_state")
     if launch == "RECONNECTED_SAME_INSTANCE" and group == "system_vmlauncher":
         start, end = (display.get("surfaceflinger_frame_"+k) for k in ("start","end"))
-        if not (_counter(start) and _counter(end) and end > start):
-            return missing, "reconnect_no_progress"
+        if not (_counter(start) and _counter(end)):
+            return missing, "reconnect_no_counters"
+        if end <= start:
+            return wrong, "reconnect_no_progress"
         if (display.get("reused_prior_instance_window") is not False or not frames
                 or not all(_counter(f.get("sf_frame_number")) and start < f["sf_frame_number"] <= end for f in frames)):
             return wrong, "reconnect_stale_frames"
@@ -140,7 +142,7 @@ def sequence(bundle, *, captured=False):
                 return "NEEDS_MANUAL_REVIEW", "guest_foreground"
         if action["step"] == "visible_scroll" and action.get("cmd"):
             if not re.search(r"\b(swipe|scroll)\b", action["cmd"]):
-                return "NEEDS_MANUAL_REVIEW", "not_a_scroll"
+                return missing, "not_a_scroll"
     if sources == {"guest_uinput_inject"}:
         return "CONFIRMED_GUEST_INJECT_ONLY", "guest_injection"
     return ("CONFIRMED_ASSISTED", "assisted") if assisted else ("CONFIRMED_NATURAL", "complete_sequence")

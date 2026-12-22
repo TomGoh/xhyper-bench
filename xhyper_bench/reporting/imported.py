@@ -61,7 +61,10 @@ def pack(records, manifest, source_root, destination):
             receipt = binding.get("desktop")
             if isinstance(receipt, dict):
                 items.extend((receipt.get(k), True) for k in ("judge", "bundle", "legacy_verdict"))
-                items.extend((v, True) for v in (receipt.get("logs") or {}).values())
+                # Independent capture references preserve a real file when a
+                # bundle claims a different digest. It remains ineligible.
+                for group in ("logs", "captures"):
+                    items.extend((v, True) for v in (receipt.get(group) or {}).values())
                 try:
                     original = admission.blob(source_root, receipt["bundle"])
                     items.extend((v, True) for v in object_json(original)["frames"])

@@ -240,10 +240,15 @@ def inspect(root, row, binding, fact):
         for frame in bundle["frames"]:
             if not frame.get("file") or not frame.get("sha256"):
                 raise ValueError("frame_reference")
+            capture = expected.get("captures", {}).get(frame["frame_id"])
+            if capture is not None and any(capture.get(k) != frame[k] for k in ("file", "sha256")):
+                raise ValueError("frame_digest_or_path")
             try:
                 read(frame)
-            except (OSError, ValueError, KeyError) as exc:
-                raise ValueError("frame_missing_or_changed") from exc
+            except ValueError as exc:
+                raise ValueError("frame_digest_or_path") from exc
+            except (OSError, KeyError) as exc:
+                raise ValueError("frame_missing") from exc
         if logs:
             _capture(bundle, logs, read)
         if verdict != fact["value"]:
@@ -280,6 +285,6 @@ def inspect(root, row, binding, fact):
             result["verdict"] = "FAILED"
         elif (issue.startswith(("foreign_", "producer_bundle_")) or issue in
               ("window_reuse_unknown_or_stale", "verdict_mismatch", "frame_log_mismatch",
-               "action_log_mismatch", "frame_log_digest", "assistance_mismatch")):
+               "action_log_mismatch", "frame_log_digest", "frame_digest_or_path", "assistance_mismatch")):
             result["verdict"] = "CORRELATION_FAILED"
     return result

@@ -233,10 +233,24 @@ class DesktopImportTests(unittest.TestCase):
         self.assertEqual(d["metrics"]["elapsed_ns"]["value"],360)
         self.assertFalse(any(m["eligible"] for m in d["metrics"].values()))
 
+    def test_preserve_mismatched_original_instead_of_reporting_missing(self):
+        original = dict(file="2.png", sha256=digest(png(2)))
+        self.bundle["frames"][2]["sha256"]="0"*64
+        self.export()
+        self.binding["desktop"]["captures"]={"2":original}
+        self.write("manifest",encoded(self.policy))
+        result = imported.pack(self.root/"rows",self.root/"manifest",self.root,self.root/"sealed")
+        display = result["decisions"][0]["display"]
+        self.assertEqual(display["verdict"],"CORRELATION_FAILED")
+        self.assertIn("frame_digest_or_path",display["reasons"])
+        self.assertEqual(imported.replay(self.root/"sealed"),result)
+
     def test_reconnection_after_new_window(self):
         window=self.bundle["display_binding"]
         window.update(window_launch_state="RECONNECTED_SAME_INSTANCE")
-        self.assertEqual(desktop.sequence(self.bundle)[1],"reconnect_no_progress")
+        self.assertEqual(desktop.sequence(self.bundle)[1],"reconnect_no_counters")
+        window.update(surfaceflinger_frame_start=1,surfaceflinger_frame_end=1)
+        self.assertEqual(desktop.sequence(self.bundle),("CORRELATION_FAILED","reconnect_no_progress"))
         window.update(surfaceflinger_frame_start=1,surfaceflinger_frame_end=5)
         self.assertEqual(desktop.sequence(self.bundle)[1],"reconnect_stale_frames")
         window.update(surfaceflinger_frame_start=0)
