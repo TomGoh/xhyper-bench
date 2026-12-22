@@ -24,7 +24,7 @@ make -C probes/linux xhb-field CC=aarch64-linux-gnu-gcc
 python -m xhyper_bench.reporting.field session.json
 ```
 
-这是独立的现场采集协议与离线复算入口，尚未纳入常规调度器的自动部署。调用方负责独占、验证设备和二进制摘要、临时目录、进程看护、事后清理。配置不写入公共负载。当前实现要求 4 KiB 页、逻辑 CPU 0–7 范围内的有效核心，具体选择由 Profile 确定。普通 xhb-node 的参数与回执不变。
+该入口可单独复算现场记录。新采集通过下文的套件进入原有调度器。调用方负责独占、验证设备和二进制摘要、临时目录、进程看护、事后清理。配置不写入公共负载。当前实现要求 4 KiB 页、逻辑 CPU 0–7 范围内的有效核心，具体选择由 Profile 确定。普通 xhb-node 的参数与回执不变。
 
 - 使用已认证的双端标准流启动 `XHB_ARMED=1 ./xhb-field --field SECONDS`。另设传输和作业硬超时。两个进程各自在独立临时目录中运行，先验 FIELD1、启动标识、PID、创建时间。未授权网络测量时不提供数据端点。
 - `field_session.number` 为每侧递增编号，`exchange` 在准备和放行前调用持久化回调。准备、校时后才放行。同跑目标时刻设在控制端未来 200 ms。使用最短往返估计目标，判定只看前后全部校时记录和实际工作进度。若断线，先按已保存身份核对退出，保留不完整批次，不能重发已发出的工作。
@@ -55,3 +55,39 @@ xhyper-bench --plugin builtin:suite plan chosen.json --inventory examples/androi
 ```
 
 运行时依次使用同一 --state-root 的 inspect、run、resume、export，再用 report 和 suite analyze 读取独立导出。诊断计划每格最多尝试一次。套件为 field、installed、external、mixed、memory、compute、concurrent、network、storage、scheduling、graphics 或 media，另可单独选择第三方工具。通过 suite list 查看具体成员。新现场协议从已部署的 xhb-field 接收参与线程及每个唤醒的进度，仍可通过原复算器读取历史收据。
+
+### 实机入口与故障恢复
+
+`builtin:suite` 同时注册 `resident.<套件名>` 的第 1 版套件。[resident.mixed 示例](../examples/android/resident.mixed.json)直接使用原有 suite 字段。[installed.all](../examples/android/installed.all.json) 也可与 `builtin:installed` 单独使用。命令行 compose 用于跨套件去重、挑选单项和指定顺序。套件名与具体成员以 `suite list` 为准。
+
+| 选择 | 用途 |
+|---|---|
+| installed、lmbench、unixbench、stream、hackbench、schbench、cyclictest | 既有 22 格及各工具分组。实际运行需分别具备能力。 |
+| memory、concurrent、bracket | 占用与流量、触页生命周期、依赖访问、同时工作及独跑前后对照。 |
+| compute、scheduling、storage、network | 原生计算与创建、通信与唤醒、私有文件与别名、双向回显与节流传输。 |
+| mixed | 固定计算、短唤醒、文件读与内存竞争，双向恢复和有界重复。 |
+| fio、fs-mark、coremark、iperf3、netperf | 使用独立产物和上游输出。服务端仅限已核实的私有链路。 |
+| graphics、glmark2、media | 合成 EGL 离屏、独立场景校验和自有音视频素材的无损往返。 |
+
+下列例子使用已安装的命令，环境变量 INVENTORY 指向经核实的本地设备记录，STATE_DIR 在该控制器内共享。应按实际授权准备私有输入。PLAN_ID 取 plan 打印的值。run 若异常退出，先保留原账本，用下面的 resume 命令对账。勿将重试当作独立重复。
+
+```sh
+xhyper-bench suite compose field.host.bracket field.guest.futex-memory --placement same --placement across --repeats 2 --out author.json
+xhyper-bench --plugin builtin:suite plan author.json --inventory "$INVENTORY" --out plan.json
+xhyper-bench --state-root "$STATE_DIR" --plugin builtin:suite --strict-plugins inspect plan.json --inventory "$INVENTORY"
+xhyper-bench --state-root "$STATE_DIR" --plugin builtin:suite --strict-plugins run plan.json --inventory "$INVENTORY"
+xhyper-bench --state-root "$STATE_DIR" --plugin builtin:suite --strict-plugins resume "$PLAN_ID" --inventory "$INVENTORY"
+xhyper-bench --state-root "$STATE_DIR" export "$PLAN_ID" --out export
+xhyper-bench report export > report.json
+xhyper-bench suite analyze export > details.json
+```
+
+不要把私有清单或连接参数复制到公开仓库。所有命令使用真实工具、入口、期限和底层镜像摘要。选择 same、within、across、reverse 时参考 N80 宿主逻辑 CPU 的预定组合 2/2、2/1、2/5、5/2。实际放核以线程回执为准，其他平台需配置自己的布局。四线程组在上簇从 4 开始，避免越过在线范围。通过 --pages default 或 base 选择原始策略或当前匿名映射禁止大页。每个块只在同一开机内重复，独立实验单位仍为宿主开机。
+
+`field.<role>.bracket` 对比整数与复制，bookend 对比复制与复制。独跑前后顺序相反，中间插入一次同跑。两个独跑速率较大者除以较小者再减一，超过 0.10 时拒绝该侧的归一化保留率。此阈值用作诊断敏感性控制，不是产品性能验收线。实际探针调度条件或目标 vCPU 绑定不匹配也拒绝。合格时共同窗速率下界除以两次独跑速率均值。观察量缺失必须连同失败原因一起分析。无时钟保证的重叠、失联的接收者或未清理的资源不能计分。启动回执丢失需等远端时限过后核对同一开机与同一路径的进程。
+
+新 field 探针需与 xhb-node 位于同一私有目录，声明 field_probe 组件和双侧 field-v2 能力。部署方应在分配资源前冻结结束时刻 stop_epoch。文件类使用仅本次创建的目录，网络类还需在设备配置声明 host_data_ip、guest_data_ip、host_data_if 和 guest_data_if，并将两端以角色为键的地址字典与接口字典按此顺序组成数组，其规范编码摘要作为 data_link。执行检查每一侧的直连路由、接口及源地址。不得改用默认路由，不能用控制通道带宽计分。网络和图形执行前另核验实际可用性。
+
+[附加工具输入](../tools/benchmarks/resident.lock) 与 [其他锁定源码](../tools/benchmarks/additional.lock) 不含二进制。fio 使用 psync、深度 1、8 MiB、4 KiB 和末尾同步。无系统共享内存的 Android 需启用上游 --disable-shm，选择单线程作业，两侧使用同一构建。fs_mark 逐次同步 32 个 4 KiB 文件。iperf3 为两秒单流 TCP，每秒 16000000 比特。netperf 测量 2048 对 64 字节请求响应，必须给 netserver 链接 [地址约束](../tools/benchmarks/netserver_pair.c)，使用 -Wl,--wrap=bind,--wrap=accept 并将该产物命名为 netserver-pair。常规 netserver 的数据端口可能监听全部地址，不能直接替换。所需摘要分别为 tool_netperf 与 tool_netserver_pair。CoreMark 使用固定 2K 工作集、自动校准、至少 10 秒和参考校验，仅在内部诊断中按原运行规则解释。
+
+glmark2 仅适用已授权的 Linux 图形会话。需具备受信的 glmark2 可执行文件、同目录 glmark2-data 及其 SHA256SUMS 清单，组件为 tool_glmark2 与 gl_assets。若工作机只具备两个场景的原始输出，可执行 `xhyper-bench suite check-gl validation.log measurement.log` 复核，结果仅代表本机输出。两个场景是 build:duration=1:use-vbo=true 与 shading:duration=1:shading=gouraud，使用 --off-screen --size 640x360 --frame-end finish，验证组另加 --validate。保留驱动和渲染器警告。V10 自带 FFmpeg 使用 tool_ffmpeg。单独的渲染探针在两侧都命名为 render，分别校验 tool_render_host 和 tool_render_guest。

@@ -16,11 +16,36 @@ if guest:
     script = sys.argv[-1]
 else:
     assert sys.argv[1:-1] == ["-s", "private-fixture", "shell", "-T"]
-    script = shlex.split(sys.argv[-1])[4]
+    script = shlex.split(sys.argv[-1])[-1]
 record = json.loads((root/"launch.json").read_text())
 parts = record["components"]
 boot = record["guest"]["boot_id"] if guest else record["host_boot_id"]
-if "exec " in script:
+if "XHB_ARMED=1" in script:
+    binary=root/"xhb-field"
+    assert hashlib.sha256(binary.read_bytes()).hexdigest() in script
+    with (root/"starts").open("a") as log:
+        print("field",guest,file=log)
+    with subprocess.Popen([binary,"--field","40"],cwd=root,stdout=subprocess.PIPE,bufsize=0,
+                          env=dict(os.environ,XHB_ARMED="1")) as proc:
+        hello=proc.stdout.readline().decode().split()
+        hello[1]=boot
+        print(*hello,flush=True)
+        while data:=proc.stdout.read(65536):
+            sys.stdout.buffer.write(data)
+            sys.stdout.flush()
+        sys.exit(proc.wait())
+elif script.startswith("awk '{print $22}' /proc/"):
+    pid=int(script.split("/")[2])
+    print(Path(f"/proc/{pid}/stat").read_text().split()[21])
+elif "pswpin" in script:
+    print("pswpin 0")
+elif "printf \"vcpu %s " in script:
+    for i in range(8):
+        print("vcpu",i,100+i,200,i,0,0)
+        print("3:cpuset:/fixture")
+        print("2:cpu:/fixture")
+        print("Cpus_allowed_list:",i)
+elif "exec " in script:
     args = shlex.split(script.split("exec ")[1])
     assert args[0] == "/fixture/node"
     binary = root/"node"
@@ -53,6 +78,10 @@ elif "getconf CLK_TCK" in script:
     print("30.2 200.1")
 elif "proc/pressure" in script:
     print("mem MemTotal: 6000000")
+    if state.get("suite"):
+        print("mem MemAvailable: 4500000")
+        if not guest:
+            print("power mWakefulness=Awake","cpuset /fixture",sep="\n")
     if not guest:
         print("vma Size: 6291456","vma Rss: 5000000","vma ShmemPmdMapped: 3500000",sep="\n")
 elif "CPU implementer" in script:
