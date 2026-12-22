@@ -66,10 +66,10 @@ def pack(records, manifest, source_root, destination):
                 if not isinstance(ref, dict):
                     continue
                 try:
-                    if binary:
-                        admission.blob(source_root, ref)
-                    else:
-                        admission.lines(source_root, ref)
+                    # Retain even an empty cited file so its missing line can be reproduced.
+                    if not binary and not any(k in ref for k in ("line", "line_start")):
+                        continue
+                    admission.blob(source_root, ref)
                 except (ValueError, TypeError, KeyError, OSError):
                     continue
                 file = ref["file"]

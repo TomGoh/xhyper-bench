@@ -207,3 +207,36 @@ class ImportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             imported.pack(src, None, self.root, self.root/"bundle")
         self.assertFalse((self.root/"bundle").exists())
+
+    def test_dated_archive_and_independent_named_evidence(self):
+        (self.root/"empty.log").write_bytes(b"")
+        row = dict(self.row, provenance="archived_20261221")
+        del row["evidence"]
+        row["evidence_map"]["desktop_evidence"] = dict(file="empty.log", line=1, sha256=digest(b""))
+        src = self.root/"archived.jsonl"
+        src.write_bytes(encoded(row))
+        result = imported.pack(src, None, self.root, self.root/"sealed")
+        decision, = result["decisions"]
+        self.assertEqual(decision["errors"], {})
+        self.assertEqual(decision["references"]["desktop_evidence"], "evidence_range")
+        self.assertEqual(decision["references"]["before"], "verified_file_and_range")
+        self.assertFalse(result["scores"])
+        self.assertEqual(result, imported.replay(self.root/"sealed"))
+        self.assertEqual(admission.semantic_errors(dict(row, rounds=20))["missing_latency_tail"], 2)
+        self.assertEqual(admission.semantic_errors(dict(row, pre_tainted=0x3000))["modules_or_taint"], 3)
+
+    def test_successful_pin_returns_full_requested_page_count(self):
+        row = dict(self.row, source="diagnostic_kmod", case="kmod.cma_probe", pages=2, rc=2,
+                   operation_outcome="OPERATION_SUCCEEDED", provenance="archived_20261221")
+        self.assertNotIn("contradictory_return", admission.semantic_errors(row))
+        for code in (-12, 1, 3):
+            self.assertIn("contradictory_return", admission.semantic_errors(dict(row,rc=code)))
+
+    def test_named_map_without_legacy_record_pointer(self):
+        del self.row["evidence"]
+        decision, = admission.admit([self.row], self.root, self.policy)
+        self.assertTrue(decision["metrics"]["elapsed_ns"]["eligible"])
+        self.row["evidence_map"]["elapsed_ns"]["line"] = 1
+        decision, = admission.admit([self.row], self.root, self.policy)
+        self.assertFalse(decision["metrics"]["elapsed_ns"]["eligible"])
+        self.assertTrue(decision["metrics"]["cpu_ns"]["eligible"])

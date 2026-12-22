@@ -51,7 +51,10 @@ def semantic_errors(row):
     if row.get("source") == "offline_model" and any(row.get(k) is not None for k in
             ("boot_id", "elapsed_ns", "cpu_ns", "content_ok", "residual_clean", *RESIDUALS)):
         errors["simulation_as_device"] = 4
-    if row.get("provenance") not in ("device_measured", "archived_recomputed", "offline_simulation", "synthetic_sample"):
+    provenance = row.get("provenance")
+    if (provenance not in ("device_measured", "fresh_clean_boot", "archived_recomputed",
+                           "offline_simulation", "synthetic_sample")
+            and not re.fullmatch(r"archived_[0-9]{8}", str(provenance))):
         errors["unknown_provenance"] = 2
     if row.get("content_ok") is not None and (type(row["content_ok"]) is not bool
             or str(row.get("case", "")).startswith("kmod.mig_")):
@@ -84,10 +87,24 @@ def semantic_errors(row):
     if (integer(row.get("call_succeeded")) and integer(row.get("call_attempts"))
             and row["call_succeeded"] > row["call_attempts"]):
         errors["call_accounting"] = 4
-    if row.get("operation_outcome") == "SUCCEEDED" and row.get("rc") not in (None, 0):
-        errors["contradictory_return"] = 4
+    if row.get("operation_outcome") in ("SUCCEEDED", "OPERATION_SUCCEEDED") and row.get("rc") not in (None, 0):
+        # A successful GUP diagnostic returns its page count. Other operations use zero.
+        if not (row.get("source") == "diagnostic_kmod" and str(row.get("case")).startswith("kmod.cma_")
+                and integer(row["rc"]) and row["rc"] == row.get("pages")):
+            errors["contradictory_return"] = 4
     if row.get("operation_outcome") == "EXPECTED_FAIL" and not row.get("rc"):
         errors["missing_expected_failure"] = 4
+    if row.get("source") == "clean_boot":
+        if row.get("kmod_loaded") is True or (integer(row.get("pre_tainted")) and row["pre_tainted"] & 0x3000):
+            errors["modules_or_taint"] = 3
+        if row.get("scenario") == "android.host-only":
+            rounds = row.get("rounds") or row.get("call_attempts")
+            if integer(rounds) and rounds > 1:
+                tail = [row.get(k) for k in ("p50_ns", "p95_ns", "p99_ns", "max_ns")]
+                if not all(integer(t) and t > 0 for t in tail):
+                    errors["missing_latency_tail"] = 2
+                elif tail != sorted(tail):
+                    errors["quantile_order"] = 4
     if row.get("scenario") == "openharmony.vm":
         touched = row.get("touched_pages")
         if any(row.get(k) is not None and row[k] != touched for k in ("pages_succeeded", "succeeded", "pages")):
@@ -95,7 +112,8 @@ def semantic_errors(row):
         if integer(touched) and row.get("touched_mib") is not None and (
                 not integer(row["touched_mib"]) or row["touched_mib"] * 256 != touched):
             errors["wrong_page_unit"] = 4
-        if integer(row.get("boot_events_sec")) and row.get("elapsed_ns") == row["boot_events_sec"] * 10**9:
+        poll = row.get("boot_events_sec", row.get("boot_observed_poll_host_s"))
+        if integer(poll) and row.get("elapsed_ns") == poll * 10**9:
             errors["poll_as_latency"] = 4
         if row.get("desktop_interaction_ok") is True and row.get("desktop_interaction_verdict") != "CONFIRMED_NATURAL":
             errors["unsupported_desktop"] = 4
@@ -136,6 +154,26 @@ def lines(root, ref):
     if not selected or any(not s.strip() for s in selected):
         raise ValueError("empty_evidence")
     return selected
+
+
+def references(root, row):
+    """Audit named citations independently. A missing desktop line cannot invalidate another aspect."""
+    refs = row.get("evidence_map") or {}
+    if not isinstance(refs, dict):
+        return {"record": "malformed_map"}
+    refs = dict(refs)
+    if row.get("evidence") is not None:
+        refs["$record"] = row["evidence"]
+    tokens = set(re.findall(r"run_r[0-9]+_\w+", str(row.get("operation_id"))))
+    status = {}
+    for key, ref in refs.items():
+        try:
+            lines(root, ref)
+            cited = set(re.findall(r"run_r[0-9]+_\w+", ref["file"]))
+            status[key] = "foreign_round" if tokens and cited - tokens else "verified_file_and_range"
+        except (KeyError, OSError, TypeError, ValueError, AttributeError) as exc:
+            status[key] = str(exc) if isinstance(exc, ValueError) else "missing_evidence"
+    return status
 
 
 def fixture(rows, raw, kernel, count):
@@ -333,8 +371,14 @@ def admit(rows, root, manifest=None):
         local = {"unsupported_desktop", "wrong_unit", "capacity_not_touched", "unmeasured_content",
                  "wrong_page_unit", "poll_as_latency", "unproven_trigger", "unbound_drains"}
         blocked.extend(sorted(set(problems) - local))
+        citations = references(root, row)
+        if not citations:
+            blocked.append("missing_evidence")
+        if "$record" in citations and citations["$record"] != "verified_file_and_range":
+            blocked.append(citations["$record"])
+        if "foreign_round" in citations.values():
+            blocked.append("foreign_round")
         try:
-            lines(root, row["evidence"])
             if not blocked:
                 blocked.extend(_eligible(root, row, (manifest or {}).get("bindings", {}).get(ids[i])))
         except (ValueError, TypeError, KeyError, OSError, AttributeError, IndexError) as e:
@@ -393,6 +437,6 @@ def admit(rows, root, manifest=None):
             metrics[field] = dict(unit=unit, reason=issue, value=row[field] if not issue else None,
                                   eligible=not issue and not blocked)
         decisions.append(dict(line=i+1, source=row.get("source"), operation_id=ids[i],
-                              reasons=blocked, metrics=metrics, errors=problems,
+                              reasons=blocked, metrics=metrics, errors=problems, references=citations,
                               outcome=row.get("operation_outcome"), claimed_tier=row.get("evidence_tier"), path=path))
     return decisions
