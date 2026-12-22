@@ -2,12 +2,13 @@
 from contextlib import ExitStack
 from ipaddress import IPv4Address
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import time
 
 from ..android import accounting
-from ..files import read_json
+from ..files import read_json, encoded, digest
 from ..android.device import _path
 from ..android.stream import _line, _send
 from ..field_session import exchange
@@ -24,10 +25,28 @@ def command(device, role, script):
 
 def private_link(config):
     endpoints = {r: IPv4Address(config[r+"_data_ip"]) for r in ROLES}
-    if (len(set(endpoints.values())) != 2 or any(not ip.is_private or ip.is_loopback
+    if (len(set(endpoints.values())) != 2 or any(ip.is_reserved or ip.is_loopback
             or ip.is_multicast or ip.is_unspecified for ip in endpoints.values())):
         raise ValueError("dedicated data pair required")
     return {r:str(ip) for r,ip in endpoints.items()}
+
+
+def link_identity(device,state):
+    """Use both explicit addresses and interfaces. Never infer a peer from the default route."""
+    ips=private_link(device.config)
+    interfaces={r:device.config[r+"_data_if"] for r in ROLES}
+    for r,other in (("host","guest"),("guest","host")):
+        if not re.fullmatch("[A-Za-z0-9_.-]{1,15}",interfaces[r]):
+            raise ValueError("invalid data interface")
+        lines=device.read(r,"ip route get "+ips[other])
+        route=lines[0].split()
+        if (route[:3]!=[ips[other],"dev",interfaces[r]] or "via" in route
+                or "src" not in route or route[route.index("src")+1]!=ips[r]):
+            raise ValueError("unverified direct route")
+    binding=digest(encoded([ips,interfaces]))
+    if binding!=state["components"].get("data_link"):
+        raise ValueError("link identity mismatch")
+    return binding
 
 
 def check_env(env):
@@ -123,6 +142,8 @@ def run(adapter,device,slot,state,raw):
     plan=phases(slot)
     doc=raw["session"]=dict(schema=1,barrier=True,binary=binary,plan=plan,before=state,
         start=time.time(),stop_epoch=deadline,budget_s=slot["timeout_s"],receivers={},receipts=[])
+    if slot["case_id"].endswith(".tcp"):
+        doc["data_link"]=link_identity(device,state)
     streams={}
     with ExitStack() as stack:
         for role in reversed(ROLES):

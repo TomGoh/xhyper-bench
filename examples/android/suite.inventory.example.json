@@ -64,7 +64,7 @@
   },
   "artifact_sets": {
     "installed": {
-      "sha256": "c5c3230234aa596a4d8abbaa6d600f47bd0d27068ac3f2eb3d0f3e4d9362c07e",
+      "sha256": "5143b72cd15796a910dcf6d1b5caebb9f20db28be62f19430b86adb8374da56a",
       "components": {
         "xhyper": "79580a17ebcd5a02837251de9a1a244d93aa0339fd7a63f427cebbb6c4bd5ead",
         "manager": "b8882339eb84290c7b50c16cc420641d2f591640493923b2e0611f5ad7ee87ec",
@@ -100,6 +100,7 @@
         "tool_schbench": "6feb156bb88639e719d7fbb17aead5e58d31d62825166e25e6661eba6787fe9b",
         "tool_stream": "bc89c547d2eeceafa9e4495f34866e98df2744d1b70387e98284012b52a85069",
         "tool_whetstone_double": "0a5a45fbd4f83e02d23d36b0948480146974648aba9a99fe1d8eec9f2e9c2332",
+        "data_link": "1d7860513bc8fc4e3bd13d50a04d830565ceccf533f35982ff12d50b6799448d",
         "field_probe": "d6576c417a9422f06e96b7e58b5f49c03bf054ac44ca268d37234f4a1a5a75af",
         "tool_fio": "b96fc797f505aa7bb01acf3305cce7ae31cae7e9488d1b6d61d70504d2f18262",
         "tool_fs_mark": "93f9b90fc5a49d82b336b36a11503d95663cfc3e83974ad70b413f7809f32935",

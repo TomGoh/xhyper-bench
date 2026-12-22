@@ -65,6 +65,8 @@ def decode(slot,raw):
         raise ValueError("unbound field protocol")
     for k in ("before","after"):
         check_env(s["environment_"+k])
+    if slot["case_id"].endswith(".tcp") and s["data_link"]!=slot["artifact"]["components"]["data_link"]:
+        raise ValueError("unbound TCP pair")
     scores=paired(s)
     result={}
     end_release=None

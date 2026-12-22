@@ -57,3 +57,21 @@ class SuiteTests(unittest.TestCase):
         p["mask"]=7
         with self.assertRaises(ValueError):
             evidence.participants(reply,dict(pid=42))
+
+    def test_link_needs_both_direct_routes(self):
+        from xhyper_bench.suite.runner import link_identity
+        from xhyper_bench.files import digest,encoded
+        class Mock:
+            config=dict(host_data_ip="192.0.2.1",guest_data_ip="192.0.2.2",
+                        host_data_if="tap1",guest_data_if="eth1")
+            gateway=""
+            def read(self,r,request):
+                return [request.split()[-1]+self.gateway+" dev "+self.config[r+"_data_if"]+
+                        " src "+self.config[r+"_data_ip"]]
+        d=Mock()
+        sha=digest(encoded([dict(host="192.0.2.1",guest="192.0.2.2"),dict(host="tap1",guest="eth1")]))
+        state=dict(components=dict(data_link=sha))
+        self.assertEqual(link_identity(d,state),sha)
+        d.gateway=" via 192.0.2.10"
+        with self.assertRaises(ValueError):
+            link_identity(d,state)

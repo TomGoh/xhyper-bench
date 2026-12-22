@@ -134,6 +134,8 @@ def run(adapter,device,slot,state,raw):
     if time.time()+120>=end:
         raise ValueError("insufficient lease")
     s=raw["session"]=dict(start=time.time(),stop_epoch=end,receivers={},runs={})
+    if name=="iperf3":
+        s["data_link"]=runner.link_identity(device,state)
     s["environment_before"]=runner.environment(device,state)
     s["threads_before"]=accounting.capture(device,state)
     procs={}
@@ -169,6 +171,9 @@ def run(adapter,device,slot,state,raw):
             rec=s["runs"][r]
             rec["exit"]=code
             if code or not output.endswith(b"DONE\n"):
+                rec["failure_sha256"]=digest(output)
+                if name!="iperf3":
+                    rec["failure"]=output[:1024].decode(errors="replace")
                 raise ValueError("tool failed or incomplete")
             chunks=re.findall(r"^BEGIN (\d+) (\d+)\n(.*?)\nFINISH \1 (\d+)\n",
                               output.decode(),re.M|re.S)
@@ -253,12 +258,18 @@ def decode(slot,raw):
         rate,=re.findall(r"^\s*\d+\s+32\s+4096\s+([\d.]+)\s+\d+\s*$",text,re.M)
         values=dict(files_s=float(rate))
     elif name=="iperf3":
+        if s["data_link"]!=slot["artifact"]["components"]["data_link"]:
+            raise ValueError("network binding")
         values=iperf(text,s["runs"][peer]["out"][0]["output"],role)
     elif name=="egl":
         node=s["receivers"][role]
+        lines=text.splitlines()
+        warnings=[]
+        while lines and lines[0].startswith("libEGL warning: "):
+            warnings.append(lines.pop(0))
         info=render(dict(before=raw["snapshot"],after=s["after"],mode="offscreen",role=role,
             digest=s["runs"][role]["sha256"],started=s["start"],end=s["end"],deadline=s["stop_epoch"],
-            pid=node["pid"],ticks=node["start_ticks"],gone=True,exit=0,lines=text.splitlines()))
+            pid=node["pid"],ticks=node["start_ticks"],gone=True,exit=0,lines=lines))
         values=dict(init_ns=info["init_ns"],median_ns=info["warm_median_ns"])
     else:
         checks=[]
@@ -273,4 +284,7 @@ def decode(slot,raw):
         values=dict(encode_ns=runs[1]["end"]-runs[1]["begin"],decode_ns=runs[2]["end"]-runs[2]["begin"])
     if not all(math.isfinite(x) and x>0 for x in values.values()):
         raise ValueError("invalid tool score")
-    return {f"{role}.{name}.{k}":v for k,v in values.items()},dict(values=values,threads=s["deltas"])
+    details=dict(values=values,threads=s["deltas"])
+    if name=="egl":
+        details.update(render=info,warnings=warnings)
+    return {f"{role}.{name}.{k}":v for k,v in values.items()},details
